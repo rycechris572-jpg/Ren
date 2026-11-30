@@ -11,6 +11,9 @@ getfenv().PP_SCRAMBLE_RE_NUM = function(...) return ... end
 -- Module table.
 local Ren = {}
 
+-- Session counters shown on the Home page.
+Ren.stats = { startedAt = os.clock(), blocks = 0, m1s = 0, punishes = 0, cancels = 0, hits = 0, damage = 0 }
+
 -- Constants.
 local BLOCK_KEY = Enum.KeyCode.F
 local TOGGLE_KEY = Enum.KeyCode.RightShift
@@ -284,6 +287,8 @@ local Settings = {
 	autoSave = true,
 	keyMenu = TOGGLE_KEY.Name,
 	keyPanic = "None",
+	favorites = "",
+	spinModel = true,
 }
 
 ---Connect a signal and track it for detach.
@@ -691,7 +696,12 @@ local function clickM1(reason)
 		end
 	end
 
-	return sendM1(Settings.m1Method, reason)
+	local sent = sendM1(Settings.m1Method, reason)
+	if sent then
+		Ren.stats.m1s += 1
+	end
+
+	return sent
 end
 
 ---Keep block held for at least a duration; overlapping requests extend it.
@@ -772,6 +782,7 @@ function Ren.updateBlockController()
 	Ren.blockPressedAt = now
 	remote:FireServer({ Goal = want and "KeyPress" or "KeyRelease", Key = BLOCK_KEY })
 	if want then
+		Ren.stats.blocks += 1
 		log("block down")
 	end
 end
@@ -1965,6 +1976,9 @@ local function onHealthChanged(health)
 		return
 	end
 
+	Ren.stats.hits += 1
+	Ren.stats.damage += drop
+
 	local bestEntry
 	for _, entry in pairs(moves) do
 		if entry.near and (not bestEntry or entry.startedAt > bestEntry.startedAt) then
@@ -2145,6 +2159,7 @@ local function firePunish(entry, why)
 	end
 	-- Auto block holds F through the swing; an M1 with block down only blocks.
 	dropBlock()
+	Ren.stats.punishes += 1
 	clickM1(string.format("punish %s (%s)", entry.punish, why))
 	Ren.timeLog(string.format("punish M1 sent (%s)", why))
 end
@@ -2936,7 +2951,12 @@ end
 function Bot.onOwnDash(kind, track)
 	-- Dashing while an attack is still playing is a dash cancel.
 	local now = os.clock()
-	if Settings.dashCancelPopup and Bot.lastAction and Bot.lastAction ~= track and Bot.lastAction.IsPlaying then
+	local cancelled = Bot.lastAction and Bot.lastAction ~= track and Bot.lastAction.IsPlaying
+	if cancelled then
+		Ren.stats.cancels += 1
+	end
+
+	if Settings.dashCancelPopup and cancelled then
 		Bot.cancelCount = (now - Bot.cancelAt < 3) and Bot.cancelCount + 1 or 1
 		Bot.cancelAt = now
 		Bot.popup(string.format("+%d DASH CANCEL", Bot.cancelCount), COLORS.now, 0.62)
@@ -3337,6 +3357,14 @@ local UI = {
 	open = true,
 	token = 0,
 	defaults = {},
+	refreshList = {},
+	decor = {},
+	makers = {},
+	homeUpdaters = {},
+	homeReady = false,
+	homeTick = 0,
+	angle = 0,
+	favApplied = nil,
 	autosavePath = "Ren/Auto.json",
 	-- Collapsed sections survive re-executes.
 	collapsed = shared.RenCollapsed or {},
@@ -3633,6 +3661,128 @@ local function applyTheme(name)
 	end
 end
 
+---Whether a setting is pinned to the Home page.
+---@param key string
+---@return boolean
+local function isFavorite(key)
+	return (",%s,"):format(Settings.favorites):find("," .. key .. ",", 1, true) ~= nil
+end
+
+---Update the changed dot and the pin of every row copy of a setting.
+---@param key string
+local function refreshDecor(key)
+	local list = UI.decor[key]
+	if not list then
+		return
+	end
+
+	local modified = Settings[key] ~= defaultOf(key)
+	local pinned = isFavorite(key)
+	for index = #list, 1, -1 do
+		local entry = list[index]
+		if entry.anchor.Parent then
+			entry.dot.Visible = modified
+			entry.pin.BackgroundTransparency = pinned and 0 or 1
+		else
+			table.remove(list, index)
+		end
+	end
+end
+
+---Chain a refresh onto a setting so every copy of its row stays in sync.
+---@param key string
+---@param refresh function
+---@param anchor Instance The row; copies that left the tree are dropped.
+local function register(key, refresh, anchor)
+	local list = UI.refreshList[key]
+	if not list then
+		list = {}
+		UI.refreshList[key] = list
+	end
+
+	table.insert(list, { fn = refresh, anchor = anchor })
+	uiRefreshers[key] = function(animate)
+		for index = #list, 1, -1 do
+			local entry = list[index]
+			if entry.anchor.Parent then
+				entry.fn(animate)
+			else
+				table.remove(list, index)
+			end
+		end
+
+		refreshDecor(key)
+	end
+end
+
+---Pin a setting to the Home page or take it off again.
+---@param key string
+---@param title string
+local function toggleFavorite(key, title)
+	local parts = {}
+	local found = false
+	for entry in Settings.favorites:gmatch("[^,]+") do
+		if entry == key then
+			found = true
+		else
+			table.insert(parts, entry)
+		end
+	end
+
+	if not found then
+		table.insert(parts, key)
+	end
+
+	Settings.favorites = table.concat(parts, ",")
+	refreshDecor(key)
+	notify(title .. (found and " unpinned" or " pinned to Home"), "dim")
+end
+
+---Add the changed from default dot and the pin diamond to a setting row.
+---@param row Frame
+---@param key string
+---@param title string
+local function decorateRow(row, key, title)
+	if key:sub(1, 3) == "wl_" then
+		return
+	end
+
+	local dot = newInstance("Frame", {
+		Position = UDim2.fromOffset(-8, 6),
+		Size = UDim2.fromOffset(4, 4),
+		BorderSizePixel = 0,
+		Visible = false,
+	}, row)
+	themeBind(dot, "BackgroundColor3")
+	corner(dot, 2)
+
+	local hit = newInstance("TextButton", {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.fromScale(1, 0.5),
+		Size = UDim2.fromOffset(16, 16),
+		BackgroundTransparency = 1,
+		Text = "",
+		AutoButtonColor = false,
+	}, row.Body.Title)
+	local pin = newInstance("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(7, 7),
+		Rotation = 45,
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+	}, hit)
+	themeBind(pin, "BackgroundColor3")
+	newInstance("UIStroke", { Color = COLORS.dim, Transparency = 0.3, Thickness = 1 }, pin)
+	connect(hit.MouseButton1Click, function()
+		toggleFavorite(key, title)
+	end)
+
+	UI.decor[key] = UI.decor[key] or {}
+	table.insert(UI.decor[key], { anchor = row, dot = dot, pin = pin })
+	refreshDecor(key)
+end
+
 ---Add a scrolling page to the window and a tab button for it.
 ---@param name string
 ---@param order number
@@ -3655,7 +3805,7 @@ local function addPage(name, order, content, sidebar)
 	newInstance("UIPadding", { PaddingTop = UDim.new(0, 2), PaddingBottom = UDim.new(0, 10), PaddingRight = UDim.new(0, 6) }, page)
 	pages[name] = page
 	UI.pageNames[page] = name
-	table.insert(UI.tabOrder, name)
+	table.insert(UI.tabOrder, order == 0 and 1 or #UI.tabOrder + 1, name)
 
 	local button = newInstance("TextButton", {
 		Size = UDim2.new(1, 0, 0, 30),
@@ -3832,12 +3982,14 @@ local function createRow(card, title, subtitle)
 	}, row)
 
 	local text = newInstance("Frame", {
+		Name = "Body",
 		Size = UDim2.new(1, -164, 0, 0),
 		AutomaticSize = Enum.AutomaticSize.Y,
 		BackgroundTransparency = 1,
 	}, row)
 	newInstance("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 2) }, text)
 	newInstance("TextLabel", {
+		Name = "Title",
 		Size = UDim2.new(1, 0, 0, 16),
 		BackgroundTransparency = 1,
 		Text = title,
@@ -3881,6 +4033,10 @@ end
 ---@param subtitle string?
 ---@param key string
 local function addSwitch(card, title, subtitle, key)
+	UI.makers[key] = function(target)
+		addSwitch(target, title, subtitle, key)
+	end
+
 	local row = createRow(card, title, subtitle)
 	local pill = newInstance("TextButton", {
 		AnchorPoint = Vector2.new(1, 0.5),
@@ -3917,7 +4073,8 @@ local function addSwitch(card, title, subtitle, key)
 	end
 
 	refresh(false)
-	uiRefreshers[key] = refresh
+	register(key, refresh, row)
+	decorateRow(row, key, title)
 	hover(pill, rest, 0.1)
 	bindReset({ row, pill }, key, title, refresh)
 	connect(pill.MouseButton1Click, function()
@@ -3937,6 +4094,10 @@ end
 ---@param step number
 ---@param suffix string?
 local function addSlider(card, title, subtitle, key, min, max, step, suffix)
+	UI.makers[key] = function(target)
+		addSlider(target, title, subtitle, key, min, max, step, suffix)
+	end
+
 	local row = createRow(card, title, subtitle)
 	local control = newInstance("Frame", {
 		AnchorPoint = Vector2.new(1, 0.5),
@@ -4006,7 +4167,8 @@ local function addSlider(card, title, subtitle, key, min, max, step, suffix)
 	end
 
 	render()
-	uiRefreshers[key] = render
+	register(key, render, row)
+	decorateRow(row, key, title)
 	bindReset({ row, hit }, key, title, render)
 
 	connect(hit.InputBegan, function(input)
@@ -4042,6 +4204,10 @@ end
 ---@param key string
 ---@param options string[]
 local function addCycle(card, title, subtitle, key, options)
+	UI.makers[key] = function(target)
+		addCycle(target, title, subtitle, key, options)
+	end
+
 	local row = createRow(card, title, subtitle)
 	local button = newInstance("TextButton", {
 		AnchorPoint = Vector2.new(1, 0.5),
@@ -4060,7 +4226,8 @@ local function addCycle(card, title, subtitle, key, options)
 		button.Text = tostring(Settings[key])
 	end
 
-	uiRefreshers[key] = refresh
+	register(key, refresh, row)
+	decorateRow(row, key, title)
 	hover(button, function()
 		return COLORS.off
 	end)
@@ -4079,6 +4246,10 @@ end
 ---@param subtitle string?
 ---@param key string
 local function addKeybind(card, title, subtitle, key)
+	UI.makers[key] = function(target)
+		addKeybind(target, title, subtitle, key)
+	end
+
 	local row = createRow(card, title, subtitle)
 	local button = newInstance("TextButton", {
 		AnchorPoint = Vector2.new(1, 0.5),
@@ -4100,7 +4271,8 @@ local function addKeybind(card, title, subtitle, key)
 	end
 
 	refresh()
-	uiRefreshers[key] = refresh
+	register(key, refresh, row)
+	decorateRow(row, key, title)
 	hover(button, function()
 		return COLORS.off
 	end)
@@ -4461,6 +4633,12 @@ end
 ---Update the status HUD, menu scale and accent theme.
 ---@param delta number
 function Ren.updateHud(delta)
+	Ren.updateHome(delta)
+
+	if UI.refreshFavorites and UI.favApplied ~= Settings.favorites then
+		UI.refreshFavorites()
+	end
+
 	if UI.scale and UI.lastScale ~= Settings.uiScale then
 		UI.lastScale = Settings.uiScale
 		if UI.open then
@@ -4840,6 +5018,363 @@ local function buildSecondaryPages(content, sidebar)
 	addTextCard(debugPage, "Debug", "Log", function()
 		return #logLines > 0 and table.concat(logLines, "\n", math.max(#logLines - 24, 1), #logLines) or "Nothing logged yet"
 	end)
+end
+
+---Rebuild the character preview from the live character.
+function Ren.refreshPreview()
+	local viewport = UI.preview
+	if not viewport or not viewport.Parent then
+		return
+	end
+
+	if UI.previewModel then
+		UI.previewModel:Destroy()
+		UI.previewModel = nil
+	end
+
+	local character = localPlayer.Character
+	if not character then
+		return
+	end
+
+	-- Some games lock their characters from cloning; open it for the copy only.
+	local archivable = character.Archivable
+	character.Archivable = true
+	local ok, clone = pcall(function()
+		return character:Clone()
+	end)
+	character.Archivable = archivable
+	if not ok or not clone then
+		return
+	end
+
+	for _, descendant in ipairs(clone:GetDescendants()) do
+		if descendant:IsA("BaseScript") or descendant:IsA("Humanoid") or descendant:IsA("Sound") then
+			descendant:Destroy()
+		elseif descendant:IsA("BasePart") then
+			descendant.Anchored = true
+		end
+	end
+
+	local root = clone:FindFirstChild("HumanoidRootPart")
+	if root and not clone.PrimaryPart then
+		clone.PrimaryPart = root
+	end
+
+	clone.Parent = viewport
+	clone:PivotTo(CFrame.new())
+	UI.previewModel = clone
+
+	-- Characters face -Z, so the camera sits on that side.
+	local boxCFrame, size = clone:GetBoundingBox()
+	local height = math.max(size.Y, 4)
+	UI.previewCamera.CFrame = CFrame.lookAt(boxCFrame.Position + Vector3.new(0, height * 0.05, -height * 1.6), boxCFrame.Position)
+end
+
+---Spin the preview and refresh the live Home values.
+---@param delta number
+function Ren.updateHome(delta)
+	if activeTab ~= "Home" or not UI.open or not UI.homeReady then
+		return
+	end
+
+	if Settings.spinModel and UI.previewModel and UI.previewModel.Parent then
+		UI.angle = (UI.angle + delta * 0.9) % (math.pi * 2)
+		UI.previewModel:PivotTo(CFrame.Angles(0, UI.angle, 0))
+	end
+
+	UI.homeTick += delta
+	if UI.homeTick < 0.2 then
+		return
+	end
+
+	UI.homeTick = 0
+	for _, updater in ipairs(UI.homeUpdaters) do
+		pcall(updater)
+	end
+end
+
+---Format seconds as m:ss or h:mm:ss.
+---@param seconds number
+---@return string
+local function formatTime(seconds)
+	seconds = math.floor(seconds)
+	if seconds >= 3600 then
+		return string.format("%d:%02d:%02d", seconds // 3600, seconds % 3600 // 60, seconds % 60)
+	end
+
+	return string.format("%d:%02d", seconds // 60, seconds % 60)
+end
+
+---Build the Home page: character, quick toggles, session stats and favorites.
+---@param content Frame
+---@param sidebar Frame
+local function buildHomePage(content, sidebar)
+	local homePage = addPage("Home", 0, content, sidebar)
+
+	-- Character card.
+	local profile = addSection(homePage, "Character")
+	local card = newInstance("Frame", {
+		Size = UDim2.new(1, 0, 0, 172),
+		BackgroundTransparency = 1,
+		LayoutOrder = nextOrder(profile),
+	}, profile)
+	table.insert(UI.sectionOf[profile].rows, { row = card, text = "character profile health server ping" })
+
+	local viewport = newInstance("ViewportFrame", {
+		Position = UDim2.fromOffset(12, 10),
+		Size = UDim2.fromOffset(132, 152),
+		BackgroundColor3 = COLORS.ink,
+		BackgroundTransparency = 0.3,
+		BorderSizePixel = 0,
+		Ambient = Color3.fromRGB(150, 150, 165),
+		LightColor = Color3.new(1, 1, 1),
+		LightDirection = Vector3.new(-0.3, -0.5, 1),
+	}, card)
+	corner(viewport, 10)
+	outline(viewport, 0.8)
+	UI.preview = viewport
+	UI.previewCamera = newInstance("Camera", { FieldOfView = 40 }, viewport)
+	viewport.CurrentCamera = UI.previewCamera
+
+	local info = newInstance("Frame", {
+		Position = UDim2.fromOffset(156, 10),
+		Size = UDim2.new(1, -168, 1, -20),
+		BackgroundTransparency = 1,
+	}, card)
+	newInstance("TextLabel", {
+		Size = UDim2.new(1, 0, 0, 20),
+		BackgroundTransparency = 1,
+		Text = localPlayer.DisplayName,
+		TextColor3 = COLORS.text,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		Font = Enum.Font.GothamBold,
+		TextSize = 16,
+	}, info)
+	newInstance("TextLabel", {
+		Position = UDim2.fromOffset(0, 22),
+		Size = UDim2.new(1, 0, 0, 14),
+		BackgroundTransparency = 1,
+		Text = string.format("@%s  •  %d days old", localPlayer.Name, localPlayer.AccountAge),
+		TextColor3 = COLORS.dim,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		Font = Enum.Font.Gotham,
+		TextSize = 11,
+	}, info)
+
+	local healthLabel = newInstance("TextLabel", {
+		Position = UDim2.fromOffset(0, 50),
+		Size = UDim2.new(1, 0, 0, 14),
+		BackgroundTransparency = 1,
+		Text = "Health",
+		TextColor3 = COLORS.text,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Font = Enum.Font.GothamMedium,
+		TextSize = 11,
+	}, info)
+	local healthTrack = newInstance("Frame", {
+		Position = UDim2.fromOffset(0, 68),
+		Size = UDim2.new(1, 0, 0, 6),
+		BackgroundColor3 = COLORS.off,
+		BorderSizePixel = 0,
+	}, info)
+	corner(healthTrack, 3)
+	local healthFill = newInstance("Frame", {
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = COLORS.good,
+		BorderSizePixel = 0,
+	}, healthTrack)
+	corner(healthFill, 3)
+
+	local serverLabel = newInstance("TextLabel", {
+		Position = UDim2.fromOffset(0, 88),
+		Size = UDim2.new(1, 0, 0, 14),
+		BackgroundTransparency = 1,
+		Text = "",
+		TextColor3 = COLORS.dim,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Font = Enum.Font.Gotham,
+		TextSize = 11,
+	}, info)
+	local pingLabel = newInstance("TextLabel", {
+		Position = UDim2.fromOffset(0, 104),
+		Size = UDim2.new(1, 0, 0, 14),
+		BackgroundTransparency = 1,
+		Text = "",
+		TextColor3 = COLORS.dim,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Font = Enum.Font.Gotham,
+		TextSize = 11,
+	}, info)
+
+	local refreshButton = newInstance("TextButton", {
+		AnchorPoint = Vector2.new(0, 1),
+		Position = UDim2.fromScale(0, 1),
+		Size = UDim2.fromOffset(104, 24),
+		Text = "Refresh model",
+		TextColor3 = COLORS.ink,
+		Font = Enum.Font.GothamBold,
+		TextSize = 11,
+		AutoButtonColor = false,
+	}, info)
+	themeBind(refreshButton, "BackgroundColor3")
+	corner(refreshButton, 6)
+	hover(refreshButton, function()
+		return COLORS.accent
+	end, 0.18)
+	connect(refreshButton.MouseButton1Click, function()
+		Ren.refreshPreview()
+		notify("Preview refreshed", "dim")
+	end)
+
+	table.insert(UI.homeUpdaters, function()
+		local character = localPlayer.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		local health = humanoid and humanoid.Health or 0
+		local maxHealth = humanoid and humanoid.MaxHealth or 100
+		local alpha = math.clamp(health / math.max(maxHealth, 1), 0, 1)
+
+		healthLabel.Text = string.format("Health   %d / %d", math.floor(health + 0.5), math.floor(maxHealth + 0.5))
+		tween(healthFill, {
+			Size = UDim2.fromScale(alpha, 1),
+			BackgroundColor3 = alpha > 0.5 and COLORS.good or (alpha > 0.25 and COLORS.warn or COLORS.bad),
+		}, QUICK)
+		serverLabel.Text = string.format("Players   %d / %d", #playersService:GetPlayers(), playersService.MaxPlayers)
+		pingLabel.Text = string.format("Ping   %d ms", math.floor(getPing() + 0.5))
+	end)
+
+	addSwitch(profile, "Spin Preview", "Slowly rotate your character", "spinModel")
+
+	-- Quick toggles: one tap per combat feature.
+	local quick = addSection(homePage, "Quick Toggles")
+	local grid = newInstance("Frame", {
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		LayoutOrder = nextOrder(quick),
+	}, quick)
+	newInstance("UIPadding", {
+		PaddingTop = UDim.new(0, 4),
+		PaddingBottom = UDim.new(0, 10),
+		PaddingLeft = UDim.new(0, 12),
+		PaddingRight = UDim.new(0, 12),
+	}, grid)
+	newInstance("UIGridLayout", {
+		CellSize = UDim2.new(0.5, -3, 0, 28),
+		CellPadding = UDim2.fromOffset(6, 6),
+		SortOrder = Enum.SortOrder.LayoutOrder,
+	}, grid)
+
+	local titles = {}
+	for index, bind in ipairs(TOGGLE_BINDS) do
+		table.insert(titles, bind.title:lower())
+
+		local chip = newInstance("TextButton", {
+			Text = bind.title,
+			Font = Enum.Font.GothamMedium,
+			TextSize = 11,
+			AutoButtonColor = false,
+			BackgroundColor3 = COLORS.off,
+			TextColor3 = COLORS.dim,
+			LayoutOrder = index,
+		}, grid)
+		corner(chip, 7)
+
+		local function restColor()
+			return Settings[bind.setting] == true and COLORS.accent or COLORS.off
+		end
+
+		local lastOn = nil
+		local function paint()
+			local on = Settings[bind.setting] == true
+			if on == lastOn then
+				return
+			end
+
+			lastOn = on
+			tween(chip, { BackgroundColor3 = restColor(), TextColor3 = on and COLORS.ink or COLORS.dim }, QUICK)
+		end
+
+		paint()
+		hover(chip, restColor, 0.1)
+		table.insert(UI.homeUpdaters, paint)
+		connect(chip.MouseButton1Click, function()
+			Settings[bind.setting] = not Settings[bind.setting]
+			local refresh = uiRefreshers[bind.setting]
+			if refresh then
+				refresh(true)
+			end
+
+			paint()
+			notify(bind.title .. (Settings[bind.setting] and " enabled" or " disabled"), Settings[bind.setting] and "good" or "dim")
+		end)
+	end
+	table.insert(UI.sectionOf[quick].rows, { row = grid, text = "quick toggles " .. table.concat(titles, " ") })
+	addAction(quick, "Disable All", "Turn every combat feature off", "Disable", Ren.disableAll)
+
+	-- Session stats, fed by counters in the combat code.
+	local session = addSection(homePage, "Session")
+	local stats = Ren.stats
+	addInfo(session, "Time", function()
+		return formatTime(os.clock() - stats.startedAt)
+	end)
+	addInfo(session, "Blocks pressed", function()
+		return tostring(stats.blocks)
+	end)
+	addInfo(session, "M1s sent", function()
+		return tostring(stats.m1s)
+	end)
+	addInfo(session, "Punishes sent", function()
+		return tostring(stats.punishes)
+	end)
+	addInfo(session, "Dash cancels", function()
+		return tostring(stats.cancels)
+	end)
+	addInfo(session, "Hits taken", function()
+		return string.format("%d  (%d dmg)", stats.hits, math.floor(stats.damage + 0.5))
+	end)
+	addAction(session, "Reset Stats", "Zero every counter and the timer", "Reset", function()
+		stats.startedAt = os.clock()
+		stats.blocks, stats.m1s, stats.punishes, stats.cancels, stats.hits, stats.damage = 0, 0, 0, 0, 0, 0
+		notify("Session stats reset", "dim")
+	end, true)
+
+	-- Favorites: any setting pinned with the diamond next to its title.
+	local favorites = addSection(homePage, "Favorites")
+	UI.refreshFavorites = function()
+		UI.favApplied = Settings.favorites
+		for _, child in ipairs(favorites:GetChildren()) do
+			if child:IsA("GuiObject") and child.LayoutOrder > 1 then
+				child:Destroy()
+			end
+		end
+		orders[favorites] = 1
+
+		local added = false
+		for key in Settings.favorites:gmatch("[^,]+") do
+			local maker = UI.makers[key]
+			if maker then
+				maker(favorites)
+				added = true
+			end
+		end
+
+		if not added then
+			createRow(favorites, "Nothing pinned yet", "Click the diamond next to any setting to pin it here")
+		end
+
+		refreshSection(UI.sectionOf[favorites])
+	end
+	UI.refreshFavorites()
+
+	connect(localPlayer.CharacterAdded, function()
+		task.delay(1.5, Ren.refreshPreview)
+	end)
+
+	UI.homeReady = true
+	Ren.refreshPreview()
 end
 
 ---Build the whole Ren window.
@@ -5287,6 +5822,7 @@ function Ren.buildGui()
 	addSwitch(counters, "Counter Punish", "M1 when a counter ends", "counterPunish")
 
 	buildSecondaryPages(content, sidebar)
+	buildHomePage(content, sidebar)
 
 	-- Small round button that brings the window back, mostly for touch.
 	launcher = newInstance("TextButton", {
@@ -5366,7 +5902,7 @@ function Ren.buildGui()
 		}, UI.hud)
 	end
 
-	selectTab("Combat", true)
+	selectTab("Home", true)
 	for name, button in pairs(tabButtons) do
 		connect(button.MouseButton1Click, function()
 			selectTab(name)
