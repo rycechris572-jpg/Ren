@@ -275,6 +275,8 @@ local Settings = {
 	dashPredictor = true,
 	dashAnticipate = true,
 	predictLead = 0.03,
+	uiTransparency = 0.3,
+	animatedBg = true,
 }
 
 ---Connect a signal and track it for detach.
@@ -3279,6 +3281,14 @@ local window = nil
 local launcher = nil
 local activeDrag = nil
 local infoAccumulator = 0
+local glass = {}
+local blobs = {}
+local particles = {}
+local backdrop = nil
+local backdropFx = nil
+local backdropGradient = nil
+local sidebarFrame = nil
+local lastTransparency = nil
 
 ---Round a number to four decimals so slider steps carry no float noise.
 ---@param value number
@@ -3414,6 +3424,7 @@ local function addSection(page, title)
 	}, page)
 	corner(card, 10)
 	outline(card, 0.88)
+	table.insert(glass, card)
 	newInstance("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, card)
 	newInstance("TextLabel", {
 		Size = UDim2.new(1, 0, 0, 28),
@@ -3760,6 +3771,49 @@ function Ren.updateInfo(delta)
 	end
 end
 
+---Apply the transparency setting and animate the backdrop while the window is open.
+---@param delta number
+function Ren.updateBackground(delta)
+	if not backdrop or not window then
+		return
+	end
+
+	local alpha = Settings.uiTransparency
+	if alpha ~= lastTransparency then
+		lastTransparency = alpha
+		backdrop.BackgroundTransparency = alpha
+		sidebarFrame.BackgroundTransparency = math.clamp(alpha + 0.2, 0, 0.95)
+		for _, card in ipairs(glass) do
+			card.BackgroundTransparency = math.clamp(alpha + 0.15, 0, 0.95)
+		end
+	end
+
+	local animate = Settings.animatedBg and window.Visible
+	backdropFx.Visible = animate
+	if not animate then
+		return
+	end
+
+	local now = os.clock()
+	backdropGradient.Rotation = (now * 10) % 360
+
+	for _, blob in ipairs(blobs) do
+		local x = 0.5 + math.sin(now * blob.speed + blob.phase) * 0.42
+		local y = 0.5 + math.cos(now * blob.speed * 0.8 + blob.phase) * 0.38
+		blob.frame.Position = UDim2.fromScale(x, y)
+	end
+
+	for _, particle in ipairs(particles) do
+		particle.y -= delta * particle.speed
+		if particle.y < -0.05 then
+			particle.y = 1.05
+			particle.x = math.random()
+		end
+
+		particle.frame.Position = UDim2.fromScale(particle.x + math.sin(now + particle.phase) * 0.01, particle.y)
+	end
+end
+
 ---Show or hide the window.
 function Ren.toggleWindow()
 	if window then
@@ -3896,12 +3950,70 @@ function Ren.buildGui()
 		AnchorPoint = Vector2.new(0.5, 0.5),
 		Position = UDim2.fromScale(0.5, 0.5),
 		Size = UDim2.fromOffset(width, height),
-		BackgroundColor3 = COLORS.bg,
+		BackgroundTransparency = 1,
 		BorderSizePixel = 0,
 		Active = true,
 	}, gui)
 	corner(window, 12)
 	outline(window, 0.7)
+
+	-- Glass backdrop: a slow gradient with orbs and particles drifting behind everything.
+	backdrop = newInstance("Frame", {
+		Name = "Backdrop",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BackgroundTransparency = Settings.uiTransparency,
+		BorderSizePixel = 0,
+		ClipsDescendants = true,
+		ZIndex = 0,
+	}, window)
+	corner(backdrop, 12)
+	backdropGradient = newInstance("UIGradient", {
+		Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, Color3.fromRGB(10, 14, 26)),
+			ColorSequenceKeypoint.new(0.5, Color3.fromRGB(14, 44, 52)),
+			ColorSequenceKeypoint.new(1, Color3.fromRGB(30, 18, 54)),
+		}),
+	}, backdrop)
+	backdropFx = newInstance("Frame", {
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		ZIndex = 0,
+	}, backdrop)
+
+	local orbColors = { COLORS.accent, Color3.fromRGB(150, 110, 255), Color3.fromRGB(80, 160, 255) }
+	for index, color in ipairs(orbColors) do
+		local orb = newInstance("Frame", {
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Size = UDim2.fromOffset(190 + index * 30, 190 + index * 30),
+			BackgroundColor3 = color,
+			BackgroundTransparency = 0.9,
+			BorderSizePixel = 0,
+			ZIndex = 0,
+		}, backdropFx)
+		corner(orb, 200)
+		table.insert(blobs, { frame = orb, speed = 0.18 + index * 0.07, phase = index * 2.1 })
+	end
+
+	for _ = 1, 22 do
+		local size = math.random(2, 4)
+		local dot = newInstance("Frame", {
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Size = UDim2.fromOffset(size, size),
+			BackgroundColor3 = COLORS.accent,
+			BackgroundTransparency = 0.55 + math.random() * 0.35,
+			BorderSizePixel = 0,
+			ZIndex = 0,
+		}, backdropFx)
+		corner(dot, 4)
+		table.insert(particles, {
+			frame = dot,
+			x = math.random(),
+			y = math.random(),
+			speed = 0.02 + math.random() * 0.05,
+			phase = math.random() * 6,
+		})
+	end
 
 	-- Title bar doubles as the drag handle.
 	local titleBar = newInstance("Frame", {
@@ -3976,6 +4088,7 @@ function Ren.buildGui()
 		BorderSizePixel = 0,
 	}, window)
 	corner(sidebar, 10)
+	sidebarFrame = sidebar
 	newInstance("UIListLayout", { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }, sidebar)
 	newInstance("UIPadding", {
 		PaddingTop = UDim.new(0, 6),
@@ -4135,6 +4248,10 @@ function Ren.buildGui()
 
 	-- Visuals.
 	local visualsPage = addPage("Visuals", 4, content, sidebar)
+	local interface = addSection(visualsPage, "Interface")
+	addSlider(interface, "Transparency", "0 is solid, higher shows more of the game behind the menu", "uiTransparency", 0, 0.9, 0.05)
+	addSwitch(interface, "Animated Background", "Drifting gradient, orbs and particles behind the menu", "animatedBg")
+
 	local players = addSection(visualsPage, "Players")
 	addSwitch(players, "ESP", "Highlight every player, whitelisted ones show green", "esp")
 	addSwitch(players, "Dash Cancel Popup", "+1 DASH CANCEL when you dash out of a move", "dashCancelPopup")
@@ -4270,6 +4387,7 @@ local STEPS = {
 	"updateCounterBait",
 	"updateLockFrame",
 	"updateEsp",
+	"updateBackground",
 	"updateInfo",
 }
 local stepErrors = {}
