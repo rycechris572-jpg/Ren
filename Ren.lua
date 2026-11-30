@@ -294,7 +294,6 @@ local Settings = {
 	keyDashStopToggle = "None",
 	keyDashStop = "None",
 	dashStopHold = 0.12,
-	dashStopAnim = true,
 	dashStopSize = 72,
 	dashStopX = 0.88,
 	dashStopY = 0.62,
@@ -5036,7 +5035,7 @@ local function buildSecondaryPages(content, sidebar)
 	end)
 end
 
----Stop a dash: zero the flat velocity, brake the game's movers and end the dash animation.
+---Stop the character's flat velocity. Animations are left alone.
 function Ren.dashStop()
 	local now = os.clock()
 	if now < (UI.stopLockedUntil or 0) then
@@ -5064,18 +5063,6 @@ function Ren.dashStop()
 			child.Velocity = Vector3.zero
 		elseif child:IsA("LinearVelocity") then
 			child.VectorVelocity = Vector3.zero
-		end
-	end
-
-	if Settings.dashStopAnim then
-		local animator = humanoid:FindFirstChildOfClass("Animator")
-		if animator then
-			for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
-				local id = tostring(track.Animation and track.Animation.AnimationId or ""):match("%d+")
-				if id and (DASH_TYPES[id] or learned.front[id] or learned.back[id] or learned.left[id] or learned.right[id]) then
-					track:Stop(0.05)
-				end
-			end
 		end
 	end
 
@@ -5969,11 +5956,10 @@ function Ren.buildGui()
 	addKeybind(boost, "Toggle Key", "Backspace clears it", "keySideBoost")
 
 	local stop = addSection(dashPage, "Dash Cancel")
-	addSwitch(stop, "Dash Cancel", "Shows a button on screen that stops your dash when pressed", "dashStop")
+	addSwitch(stop, "Dash Cancel", "Shows a button on screen that stops your velocity when pressed", "dashStop")
 	addKeybind(stop, "Toggle Key", "Backspace clears it", "keyDashStopToggle")
-	addKeybind(stop, "Stop Key", "A keyboard key that stops your dash too", "keyDashStop")
+	addKeybind(stop, "Stop Key", "A keyboard key that stops your velocity too", "keyDashStop")
 	addSlider(stop, "Brake Time", "How long your speed is held at zero", "dashStopHold", 0, 0.4, 0.01, "s")
-	addSwitch(stop, "Stop Dash Animation", "Also ends the dash animation so you can act right away", "dashStopAnim")
 	addSlider(stop, "Button Size", "Drag the button while this menu is open to move it", "dashStopSize", 48, 120, 2, "px")
 	addAction(stop, "Reset Button", "Put the button back in its default spot", "Reset", function()
 		Settings.dashStopX = UI.defaults.dashStopX
