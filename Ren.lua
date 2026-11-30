@@ -12,7 +12,7 @@ getfenv().PP_SCRAMBLE_RE_NUM = function(...) return ... end
 local Ren = {}
 
 -- Session counters shown on the Home page.
-Ren.stats = { startedAt = os.clock(), blocks = 0, m1s = 0, punishes = 0, cancels = 0, hits = 0, damage = 0 }
+Ren.stats = { startedAt = os.clock(), blocks = 0, m1s = 0, punishes = 0, cancels = 0, stops = 0, hits = 0, damage = 0 }
 
 -- Constants.
 local BLOCK_KEY = Enum.KeyCode.F
@@ -74,6 +74,7 @@ local TOGGLE_BINDS = {
 	{ setting = "punishBlock", key = "keyPunishBlock", title = "Punish M1" },
 	{ setting = "punishConsec", key = "keyPunishConsec", title = "Punish Consec" },
 	{ setting = "sideBoost", key = "keySideBoost", title = "Side Dash Boost" },
+	{ setting = "dashStop", key = "keyDashStopToggle", title = "Dash Cancel" },
 }
 -- Swings at or under this length count as M1s for Punish Blocked M1.
 local M1_MAX_LENGTH = 1.0
@@ -289,6 +290,14 @@ local Settings = {
 	keyPanic = "None",
 	favorites = "",
 	spinModel = true,
+	dashStop = false,
+	keyDashStopToggle = "None",
+	keyDashStop = "None",
+	dashStopHold = 0.12,
+	dashStopAnim = true,
+	dashStopSize = 72,
+	dashStopX = 0.88,
+	dashStopY = 0.62,
 }
 
 ---Connect a signal and track it for detach.
@@ -2991,7 +3000,7 @@ function Bot.boostDash(kind, track)
 		local startedAt = os.clock()
 		local endAt = startedAt + length * Settings.boostLength
 
-		while os.clock() < endAt and myRoot.Parent and humanoid.Health > 0 do
+		while os.clock() < endAt and myRoot.Parent and humanoid.Health > 0 and not (Ren.dashStoppedAt and Ren.dashStoppedAt > startedAt) do
 			runService.Heartbeat:Wait()
 			if isRagdolled(character, humanoid) then
 				break
@@ -3267,6 +3276,11 @@ function Bot.onKey(input, processed)
 
 	if Settings.keyPanic ~= "None" and code.Name == Settings.keyPanic then
 		Ren.panic()
+		return
+	end
+
+	if Settings.dashStop and Settings.keyDashStop ~= "None" and code.Name == Settings.keyDashStop then
+		Ren.dashStop()
 		return
 	end
 
@@ -4650,6 +4664,8 @@ function Ren.updateHud(delta)
 		applyTheme(Settings.uiTheme)
 	end
 
+	Ren.updateDashButton()
+
 	if not UI.hud then
 		return
 	end
@@ -5020,6 +5036,151 @@ local function buildSecondaryPages(content, sidebar)
 	end)
 end
 
+---Stop a dash: zero the flat velocity, brake the game's movers and end the dash animation.
+function Ren.dashStop()
+	local now = os.clock()
+	if now < (UI.stopLockedUntil or 0) then
+		return
+	end
+
+	local character, myRoot, humanoid = getMe()
+	if not (character and myRoot and humanoid) or humanoid.Health <= 0 or isRagdolled(character, humanoid) then
+		return
+	end
+
+	UI.stopLockedUntil = now + 0.15
+	Ren.dashStoppedAt = now
+	Ren.stats.stops += 1
+
+	local function zero()
+		local velocity = myRoot.AssemblyLinearVelocity
+		myRoot.AssemblyLinearVelocity = Vector3.new(0, velocity.Y, 0)
+	end
+	zero()
+
+	-- Movers the game uses for a dash keep pushing unless they are told to hold still.
+	for _, child in ipairs(myRoot:GetChildren()) do
+		if child:IsA("BodyVelocity") then
+			child.Velocity = Vector3.zero
+		elseif child:IsA("LinearVelocity") then
+			child.VectorVelocity = Vector3.zero
+		end
+	end
+
+	if Settings.dashStopAnim then
+		local animator = humanoid:FindFirstChildOfClass("Animator")
+		if animator then
+			for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+				local id = tostring(track.Animation and track.Animation.AnimationId or ""):match("%d+")
+				if id and (DASH_TYPES[id] or learned.front[id] or learned.back[id] or learned.left[id] or learned.right[id]) then
+					track:Stop(0.05)
+				end
+			end
+		end
+	end
+
+	-- Hold the speed at zero for a moment in case the game applies it again.
+	local hold = Settings.dashStopHold
+	if hold > 0 then
+		task.spawn(function()
+			local untilAt = now + hold
+			while os.clock() < untilAt and myRoot.Parent do
+				runService.Heartbeat:Wait()
+				zero()
+			end
+		end)
+	end
+end
+
+---Build the round on-screen button that triggers the dash stop.
+---While the menu is open it drags instead, so it can be placed anywhere.
+function Ren.buildDashButton()
+	local size = Settings.dashStopSize
+	local button = newInstance("TextButton", {
+		Name = "DashCancel",
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(Settings.dashStopX, Settings.dashStopY),
+		Size = UDim2.fromOffset(size, size),
+		BackgroundColor3 = COLORS.bg,
+		BackgroundTransparency = 0.12,
+		Text = "DASH\nCANCEL",
+		TextColor3 = COLORS.text,
+		Font = Enum.Font.GothamBold,
+		TextSize = math.floor(size * 0.17),
+		AutoButtonColor = false,
+		Visible = false,
+		ZIndex = 10,
+	}, gui)
+	newInstance("UICorner", { CornerRadius = UDim.new(0.5, 0) }, button)
+	outline(button, 0.15, 2)
+	local pop = newInstance("UIScale", {}, button)
+	UI.dashButton = button
+
+	local dragging, dragStart, startX, startY = false, nil, 0, 0
+	connect(button.InputBegan, function(input)
+		if not isPointer(input) then
+			return
+		end
+
+		if UI.open then
+			dragging = true
+			dragStart = input.Position
+			startX, startY = Settings.dashStopX, Settings.dashStopY
+			return
+		end
+
+		Ren.dashStop()
+		button.BackgroundColor3 = COLORS.accent
+		tween(button, { BackgroundColor3 = COLORS.bg }, SMOOTH)
+		pop.Scale = 0.88
+		tween(pop, { Scale = 1 }, QUICK)
+	end)
+	connect(userInputService.InputChanged, function(input)
+		if not dragging or not isPointerMove(input) then
+			return
+		end
+
+		local area = gui.AbsoluteSize
+		local moved = input.Position - dragStart
+		Settings.dashStopX = math.clamp(startX + moved.X / math.max(area.X, 1), 0.04, 0.96)
+		Settings.dashStopY = math.clamp(startY + moved.Y / math.max(area.Y, 1), 0.06, 0.94)
+	end)
+	connect(userInputService.InputEnded, function(input)
+		if isPointer(input) then
+			dragging = false
+		end
+	end)
+end
+
+---Show the button only while Dash Cancel is on, and keep its size, spot and label current.
+function Ren.updateDashButton()
+	local button = UI.dashButton
+	if not button then
+		return
+	end
+
+	button.Visible = Settings.dashStop == true
+	if not button.Visible then
+		return
+	end
+
+	local size = Settings.dashStopSize
+	if button.Size.X.Offset ~= size then
+		button.Size = UDim2.fromOffset(size, size)
+		button.TextSize = math.floor(size * 0.17)
+	end
+
+	local position = UDim2.fromScale(Settings.dashStopX, Settings.dashStopY)
+	if button.Position ~= position then
+		button.Position = position
+	end
+
+	local label = UI.open and "DRAG" or "DASH\nCANCEL"
+	if button.Text ~= label then
+		button.Text = label
+	end
+end
+
 ---Rebuild the character preview from the live character.
 function Ren.refreshPreview()
 	local viewport = UI.preview
@@ -5329,6 +5490,9 @@ local function buildHomePage(content, sidebar)
 	addInfo(session, "Punishes sent", function()
 		return tostring(stats.punishes)
 	end)
+	addInfo(session, "Dash stops", function()
+		return tostring(stats.stops)
+	end)
 	addInfo(session, "Dash cancels", function()
 		return tostring(stats.cancels)
 	end)
@@ -5337,7 +5501,7 @@ local function buildHomePage(content, sidebar)
 	end)
 	addAction(session, "Reset Stats", "Zero every counter and the timer", "Reset", function()
 		stats.startedAt = os.clock()
-		stats.blocks, stats.m1s, stats.punishes, stats.cancels, stats.hits, stats.damage = 0, 0, 0, 0, 0, 0
+		stats.blocks, stats.m1s, stats.punishes, stats.cancels, stats.stops, stats.hits, stats.damage = 0, 0, 0, 0, 0, 0, 0
 		notify("Session stats reset", "dim")
 	end, true)
 
@@ -5804,6 +5968,19 @@ function Ren.buildGui()
 	addSwitch(boost, "Boost", "Longer side dash", "sideBoost")
 	addKeybind(boost, "Toggle Key", "Backspace clears it", "keySideBoost")
 
+	local stop = addSection(dashPage, "Dash Cancel")
+	addSwitch(stop, "Dash Cancel", "Shows a button on screen that stops your dash when pressed", "dashStop")
+	addKeybind(stop, "Toggle Key", "Backspace clears it", "keyDashStopToggle")
+	addKeybind(stop, "Stop Key", "A keyboard key that stops your dash too", "keyDashStop")
+	addSlider(stop, "Brake Time", "How long your speed is held at zero", "dashStopHold", 0, 0.4, 0.01, "s")
+	addSwitch(stop, "Stop Dash Animation", "Also ends the dash animation so you can act right away", "dashStopAnim")
+	addSlider(stop, "Button Size", "Drag the button while this menu is open to move it", "dashStopSize", 48, 120, 2, "px")
+	addAction(stop, "Reset Button", "Put the button back in its default spot", "Reset", function()
+		Settings.dashStopX = UI.defaults.dashStopX
+		Settings.dashStopY = UI.defaults.dashStopY
+		notify("Dash cancel button reset", "dim")
+	end)
+
 	local back = addSection(dashPage, "Backdash Cancel M1")
 	addSwitch(back, "Enabled", "Perfectly timed M1 when someone backdash cancels", "bdcCatch")
 	addKeybind(back, "Toggle Key", "Backspace clears it", "keyBackdashM1")
@@ -5841,6 +6018,8 @@ function Ren.buildGui()
 		return COLORS.bg
 	end, 0.08)
 	connect(launcher.MouseButton1Click, Ren.toggleWindow)
+
+	Ren.buildDashButton()
 
 	-- Toast stack in the bottom right corner.
 	UI.toastHolder = newInstance("Frame", {
