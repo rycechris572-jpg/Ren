@@ -277,6 +277,13 @@ local Settings = {
 	predictLead = 0.03,
 	uiTransparency = 0.3,
 	animatedBg = true,
+	uiTheme = "Teal",
+	uiScale = 1,
+	toasts = true,
+	hud = true,
+	autoSave = true,
+	keyMenu = TOGGLE_KEY.Name,
+	keyPanic = "None",
 }
 
 ---Connect a signal and track it for detach.
@@ -3233,8 +3240,18 @@ function Bot.onKey(input, processed)
 	end
 
 	local code = input.KeyCode
-	if code == TOGGLE_KEY then
+	if code.Name == Settings.keyMenu then
 		Ren.toggleWindow()
+		return
+	end
+
+	if Settings.keyPanic ~= "None" and code.Name == Settings.keyPanic then
+		Ren.panic()
+		return
+	end
+
+	if code == Enum.KeyCode.K and userInputService:IsKeyDown(Enum.KeyCode.LeftControl) then
+		Ren.focusSearch()
 		return
 	end
 
@@ -3271,6 +3288,7 @@ function Bot.cleanBinds()
 	end
 end
 
+
 -- Interface state.
 local infoRows = {}
 local pages = {}
@@ -3290,31 +3308,51 @@ local backdropGradient = nil
 local sidebarFrame = nil
 local lastTransparency = nil
 
+-- Everything the premium layer adds lives in one table to stay under the local limit.
+local UI = {
+	themes = {
+		{ name = "Teal", accent = Color3.fromRGB(94, 234, 212), dark = Color3.fromRGB(45, 140, 128) },
+		{ name = "Violet", accent = Color3.fromRGB(167, 139, 250), dark = Color3.fromRGB(99, 80, 170) },
+		{ name = "Rose", accent = Color3.fromRGB(251, 113, 133), dark = Color3.fromRGB(160, 62, 80) },
+		{ name = "Amber", accent = Color3.fromRGB(251, 191, 36), dark = Color3.fromRGB(150, 110, 20) },
+		{ name = "Azure", accent = Color3.fromRGB(96, 165, 250), dark = Color3.fromRGB(52, 100, 170) },
+	},
+	themeNames = { "Teal", "Violet", "Rose", "Amber", "Azure" },
+	theme = "Teal",
+	themed = {},
+	sections = {},
+	sectionOf = setmetatable({}, { __mode = "k" }),
+	pageNames = setmetatable({}, { __mode = "k" }),
+	tabOrder = {},
+	badges = {},
+	toasts = {},
+	toastCount = 0,
+	hudLines = {},
+	hudAccumulator = 0,
+	hudFrames = 0,
+	saveAccumulator = 0,
+	autoWasOn = false,
+	snapshot = nil,
+	query = "",
+	open = true,
+	token = 0,
+	defaults = {},
+	autosavePath = "Ren/Auto.json",
+	-- Collapsed sections survive re-executes.
+	collapsed = shared.RenCollapsed or {},
+}
+shared.RenCollapsed = UI.collapsed
+
+-- Defaults come from the untouched settings so right click can restore them.
+for key, value in pairs(Settings) do
+	UI.defaults[key] = value
+end
+
 ---Round a number to four decimals so slider steps carry no float noise.
 ---@param value number
 ---@return number
 local function roundValue(value)
 	return math.floor(value * 10000 + 0.5) / 10000
-end
-
----Give a gui object rounded corners.
----@param parent GuiObject
----@param radius number
-local function corner(parent, radius)
-	return newInstance("UICorner", { CornerRadius = UDim.new(0, radius) }, parent)
-end
-
----Draw a thin accent outline around a gui object.
----@param parent GuiObject
----@param transparency number?
----@param thickness number?
-local function outline(parent, transparency, thickness)
-	return newInstance("UIStroke", {
-		Color = COLORS.accent,
-		Transparency = transparency or 0.85,
-		Thickness = thickness or 1,
-		ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
-	}, parent)
 end
 
 ---Check whether an input is a click or a tap.
@@ -3351,6 +3389,250 @@ local function countLearned(name)
 	return count
 end
 
+---Bind a color property to a theme key so theme changes recolor it.
+---@param instance Instance
+---@param property string
+---@param key string?
+---@return Instance
+local function themeBind(instance, property, key)
+	key = key or "accent"
+	instance[property] = COLORS[key]
+	table.insert(UI.themed, { instance = instance, property = property, key = key })
+	return instance
+end
+
+---Give a gui object rounded corners.
+---@param parent GuiObject
+---@param radius number
+local function corner(parent, radius)
+	return newInstance("UICorner", { CornerRadius = UDim.new(0, radius) }, parent)
+end
+
+---Draw a thin themed outline around a gui object.
+---@param parent GuiObject
+---@param transparency number?
+---@param thickness number?
+local function outline(parent, transparency, thickness)
+	local stroke = newInstance("UIStroke", {
+		Transparency = transparency or 0.85,
+		Thickness = thickness or 1,
+		ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+	}, parent)
+
+	return themeBind(stroke, "Color")
+end
+
+---Slide a short message in from the corner of the screen.
+---@param text string
+---@param kind string? "good", "bad", "dim" or nil for the accent color.
+local function notify(text, kind)
+	local stack = UI.toastHolder
+	if not Settings.toasts or not stack then
+		return
+	end
+
+	local color = COLORS.accent
+	if kind == "good" then
+		color = COLORS.good
+	elseif kind == "bad" then
+		color = COLORS.bad
+	elseif kind == "dim" then
+		color = COLORS.dim
+	end
+
+	-- Keep the stack short; the oldest toast leaves early.
+	if #UI.toasts >= 4 then
+		local oldest = table.remove(UI.toasts, 1)
+		if oldest.Parent then
+			oldest:Destroy()
+		end
+	end
+
+	UI.toastCount += 1
+	local slot = newInstance("Frame", {
+		Size = UDim2.fromOffset(240, 34),
+		BackgroundTransparency = 1,
+		LayoutOrder = UI.toastCount,
+	}, stack)
+	local card = newInstance("Frame", {
+		Position = UDim2.fromOffset(260, 0),
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = COLORS.bg,
+		BackgroundTransparency = 0.08,
+		BorderSizePixel = 0,
+	}, slot)
+	corner(card, 8)
+	newInstance("UIStroke", { Color = color, Transparency = 0.6, Thickness = 1 }, card)
+	corner(newInstance("Frame", {
+		Position = UDim2.fromOffset(8, 6),
+		Size = UDim2.new(0, 3, 1, -12),
+		BackgroundColor3 = color,
+		BorderSizePixel = 0,
+	}, card), 2)
+	newInstance("TextLabel", {
+		Position = UDim2.fromOffset(20, 0),
+		Size = UDim2.new(1, -28, 1, 0),
+		BackgroundTransparency = 1,
+		Text = text,
+		TextColor3 = COLORS.text,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		Font = Enum.Font.GothamMedium,
+		TextSize = 12,
+	}, card)
+
+	table.insert(UI.toasts, slot)
+	tween(card, { Position = UDim2.fromOffset(0, 0) }, SMOOTH)
+
+	task.delay(2.4, function()
+		if not slot.Parent then
+			return
+		end
+
+		tween(card, { Position = UDim2.fromOffset(260, 0) }, QUICK)
+		task.wait(0.15)
+
+		local index = table.find(UI.toasts, slot)
+		if index then
+			table.remove(UI.toasts, index)
+		end
+		slot:Destroy()
+	end)
+end
+
+---Brighten a button while the pointer is over it.
+---@param button GuiButton
+---@param rest function Returns the resting color.
+---@param amount number?
+local function hover(button, rest, amount)
+	connect(button.MouseEnter, function()
+		tween(button, { BackgroundColor3 = rest():Lerp(Color3.new(1, 1, 1), amount or 0.12) }, QUICK)
+	end)
+	connect(button.MouseLeave, function()
+		tween(button, { BackgroundColor3 = rest() }, QUICK)
+	end)
+end
+
+---Default value of a setting.
+---@param key string
+---@return any
+local function defaultOf(key)
+	local value = UI.defaults[key]
+	if value ~= nil then
+		return value
+	end
+
+	-- Whitelist entries have no default row and start off.
+	if type(Settings[key]) == "boolean" then
+		return false
+	end
+
+	return Settings[key]
+end
+
+---Restore one setting to its default and refresh its control.
+---@param key string
+---@param title string
+---@param refresh function
+local function resetControl(key, title, refresh)
+	local value = defaultOf(key)
+	if Settings[key] == value then
+		return
+	end
+
+	Settings[key] = value
+	refresh(true)
+	notify(title .. " reset", "dim")
+end
+
+---Reset a setting when any of the given objects is right clicked.
+---@param targets GuiObject[]
+---@param key string
+---@param title string
+---@param refresh function
+local function bindReset(targets, key, title, refresh)
+	for _, target in ipairs(targets) do
+		connect(target.InputBegan, function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton2 then
+				resetControl(key, title, refresh)
+			end
+		end)
+	end
+end
+
+---Set the accent colors from a theme name.
+---@param name string
+---@return boolean
+local function setThemeColors(name)
+	for _, theme in ipairs(UI.themes) do
+		if theme.name == name then
+			COLORS.accent = theme.accent
+			COLORS.accentDark = theme.dark
+			UI.theme = name
+			return true
+		end
+	end
+
+	return false
+end
+
+---Show one page and highlight its tab.
+---@param name string
+---@param instant boolean? Skip the slide in.
+local function selectTab(name, instant)
+	if not pages[name] then
+		return
+	end
+
+	local changed = activeTab ~= name
+	activeTab = name
+	for pageName, page in pairs(pages) do
+		page.Visible = pageName == name
+	end
+
+	if changed and not instant then
+		local page = pages[name]
+		page.Position = UDim2.fromOffset(0, 12)
+		tween(page, { Position = UDim2.fromOffset(0, 0) }, SMOOTH)
+	end
+
+	for buttonName, button in pairs(tabButtons) do
+		local selected = buttonName == name
+		tween(button, { BackgroundTransparency = selected and 0.84 or 1, TextColor3 = selected and COLORS.accent or COLORS.dim }, QUICK)
+
+		local bar = button:FindFirstChild("Bar")
+		if bar then
+			bar.BackgroundColor3 = COLORS.accent
+			tween(bar, { Size = UDim2.fromOffset(3, selected and 16 or 0) }, QUICK)
+		end
+	end
+end
+
+---Switch the accent theme and recolor everything already built.
+---@param name string
+local function applyTheme(name)
+	if not setThemeColors(name) then
+		return
+	end
+
+	for index = #UI.themed, 1, -1 do
+		local entry = UI.themed[index]
+		if entry.instance.Parent then
+			tween(entry.instance, { [entry.property] = COLORS[entry.key] }, SMOOTH)
+		else
+			table.remove(UI.themed, index)
+		end
+	end
+
+	for _, refresh in pairs(uiRefreshers) do
+		pcall(refresh, false)
+	end
+
+	if activeTab then
+		selectTab(activeTab, true)
+	end
+end
+
 ---Add a scrolling page to the window and a tab button for it.
 ---@param name string
 ---@param order number
@@ -3364,20 +3646,22 @@ local function addPage(name, order, content, sidebar)
 		BackgroundTransparency = 1,
 		BorderSizePixel = 0,
 		ScrollBarThickness = 3,
-		ScrollBarImageColor3 = COLORS.accentDark,
 		AutomaticCanvasSize = Enum.AutomaticSize.Y,
 		CanvasSize = UDim2.new(),
 		Visible = false,
 	}, content)
+	themeBind(page, "ScrollBarImageColor3", "accentDark")
 	newInstance("UIListLayout", { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder }, page)
 	newInstance("UIPadding", { PaddingTop = UDim.new(0, 2), PaddingBottom = UDim.new(0, 10), PaddingRight = UDim.new(0, 6) }, page)
 	pages[name] = page
+	UI.pageNames[page] = name
+	table.insert(UI.tabOrder, name)
 
 	local button = newInstance("TextButton", {
 		Size = UDim2.new(1, 0, 0, 30),
 		BackgroundColor3 = COLORS.accent,
 		BackgroundTransparency = 1,
-		Text = "  " .. name,
+		Text = name,
 		TextColor3 = COLORS.dim,
 		TextXAlignment = Enum.TextXAlignment.Left,
 		Font = Enum.Font.GothamMedium,
@@ -3386,31 +3670,68 @@ local function addPage(name, order, content, sidebar)
 		LayoutOrder = order,
 	}, sidebar)
 	corner(button, 8)
+	newInstance("UIPadding", { PaddingLeft = UDim.new(0, 14) }, button)
+	corner(newInstance("Frame", {
+		Name = "Bar",
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.new(0, -9, 0.5, 0),
+		Size = UDim2.fromOffset(3, 0),
+		BackgroundColor3 = COLORS.accent,
+		BorderSizePixel = 0,
+	}, button), 2)
+	UI.badges[name] = newInstance("TextLabel", {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -2, 0.5, 0),
+		Size = UDim2.fromOffset(22, 14),
+		BackgroundTransparency = 1,
+		Text = "",
+		TextColor3 = COLORS.dim,
+		Font = Enum.Font.GothamBold,
+		TextSize = 10,
+	}, button)
 	tabButtons[name] = button
+
+	-- Unselected tabs light up softly under the pointer.
+	connect(button.MouseEnter, function()
+		if activeTab ~= name then
+			tween(button, { BackgroundTransparency = 0.93 }, QUICK)
+		end
+	end)
+	connect(button.MouseLeave, function()
+		if activeTab ~= name then
+			tween(button, { BackgroundTransparency = 1 }, QUICK)
+		end
+	end)
 
 	return page
 end
 
----Show one page and highlight its tab.
----@param name string
-local function selectTab(name)
-	if not pages[name] then
-		return
+---Show or hide the rows of a section from its collapsed flag and the search text.
+---@param section table
+local function refreshSection(section)
+	local searching = UI.query ~= ""
+	local titleHit = searching and section.title:lower():find(UI.query, 1, true) ~= nil
+	local matches = 0
+
+	for index = #section.rows, 1, -1 do
+		local entry = section.rows[index]
+		if not entry.row.Parent then
+			table.remove(section.rows, index)
+		else
+			local match = not searching or titleHit or entry.text:find(UI.query, 1, true) ~= nil
+			entry.row.Visible = match and (searching or not section.collapsed)
+			if match then
+				matches += 1
+			end
+		end
 	end
 
-	activeTab = name
-	for pageName, page in pairs(pages) do
-		page.Visible = pageName == name
-	end
-
-	for buttonName, button in pairs(tabButtons) do
-		local selected = buttonName == name
-		button.BackgroundTransparency = selected and 0.82 or 1
-		button.TextColor3 = selected and COLORS.accent or COLORS.dim
-	end
+	section.card.Visible = not searching or titleHit or matches > 0
+	section.chevron.Text = section.collapsed and "+" or "–"
+	section.matches = searching and matches or 0
 end
 
----Start a card with a heading on a page.
+---Start a collapsible card with a heading on a page.
 ---@param page ScrollingFrame
 ---@param title string
 ---@return Frame
@@ -3426,16 +3747,58 @@ local function addSection(page, title)
 	outline(card, 0.88)
 	table.insert(glass, card)
 	newInstance("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, card)
-	newInstance("TextLabel", {
-		Size = UDim2.new(1, 0, 0, 28),
+
+	-- The header stays at layout order 1; the whitelist rebuild depends on it.
+	local header = newInstance("TextButton", {
+		Size = UDim2.new(1, 0, 0, 30),
 		BackgroundTransparency = 1,
-		Text = "   " .. title:upper(),
-		TextColor3 = COLORS.accent,
+		Text = "",
+		AutoButtonColor = false,
+		LayoutOrder = nextOrder(card),
+	}, card)
+	corner(themeBind(newInstance("Frame", {
+		Position = UDim2.fromOffset(10, 9),
+		Size = UDim2.fromOffset(3, 12),
+		BorderSizePixel = 0,
+	}, header), "BackgroundColor3"), 2)
+	themeBind(newInstance("TextLabel", {
+		Position = UDim2.fromOffset(20, 0),
+		Size = UDim2.new(1, -50, 1, 0),
+		BackgroundTransparency = 1,
+		Text = title:upper(),
 		TextXAlignment = Enum.TextXAlignment.Left,
 		Font = Enum.Font.GothamBold,
 		TextSize = 11,
-		LayoutOrder = nextOrder(card),
-	}, card)
+	}, header), "TextColor3")
+	local chevron = newInstance("TextLabel", {
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.new(1, -10, 0, 0),
+		Size = UDim2.fromOffset(20, 30),
+		BackgroundTransparency = 1,
+		Text = "–",
+		TextColor3 = COLORS.dim,
+		Font = Enum.Font.GothamBold,
+		TextSize = 14,
+	}, header)
+
+	local key = (UI.pageNames[page] or "?") .. "/" .. title
+	local section = {
+		card = card,
+		title = title,
+		page = UI.pageNames[page],
+		rows = {},
+		chevron = chevron,
+		collapsed = UI.collapsed[key] == true,
+		matches = 0,
+	}
+	table.insert(UI.sections, section)
+	UI.sectionOf[card] = section
+
+	connect(header.MouseButton1Click, function()
+		section.collapsed = not section.collapsed
+		UI.collapsed[key] = section.collapsed or nil
+		refreshSection(section)
+	end)
 
 	return card
 end
@@ -3457,6 +3820,15 @@ local function createRow(card, title, subtitle)
 		PaddingBottom = UDim.new(0, 7),
 		PaddingLeft = UDim.new(0, 12),
 		PaddingRight = UDim.new(0, 12),
+	}, row)
+
+	-- Hairline above each row; anchored to the top so the automatic size cannot feed back on it.
+	newInstance("Frame", {
+		Position = UDim2.fromOffset(0, -7),
+		Size = UDim2.new(1, 0, 0, 1),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BackgroundTransparency = 0.94,
+		BorderSizePixel = 0,
 	}, row)
 
 	local text = newInstance("Frame", {
@@ -3492,6 +3864,14 @@ local function createRow(card, title, subtitle)
 		}, text)
 	end
 
+	local section = UI.sectionOf[card]
+	if section then
+		table.insert(section.rows, { row = row, text = (title .. " " .. (subtitle or "")):lower() })
+		if section.collapsed or UI.query ~= "" then
+			refreshSection(section)
+		end
+	end
+
 	return row
 end
 
@@ -3505,42 +3885,49 @@ local function addSwitch(card, title, subtitle, key)
 	local pill = newInstance("TextButton", {
 		AnchorPoint = Vector2.new(1, 0.5),
 		Position = UDim2.fromScale(1, 0.5),
-		Size = UDim2.fromOffset(40, 20),
+		Size = UDim2.fromOffset(42, 22),
 		Text = "",
 		AutoButtonColor = false,
 		BackgroundColor3 = COLORS.off,
 	}, row)
-	corner(pill, 10)
+	corner(pill, 11)
 	local knob = newInstance("Frame", {
-		Size = UDim2.fromOffset(16, 16),
-		Position = UDim2.fromOffset(2, 2),
+		AnchorPoint = Vector2.new(0, 0.5),
+		Size = UDim2.fromOffset(18, 18),
+		Position = UDim2.new(0, 2, 0.5, 0),
 		BackgroundColor3 = COLORS.text,
 		BorderSizePixel = 0,
 	}, pill)
-	corner(knob, 8)
+	corner(knob, 9)
+
+	local function rest()
+		return Settings[key] == true and COLORS.accent or COLORS.off
+	end
 
 	local function refresh(animate)
 		local on = Settings[key] == true
-		local color = on and COLORS.accent or COLORS.off
-		local position = on and UDim2.fromOffset(22, 2) or UDim2.fromOffset(2, 2)
+		local position = on and UDim2.new(0, 22, 0.5, 0) or UDim2.new(0, 2, 0.5, 0)
 		if animate then
-			tween(pill, { BackgroundColor3 = color }, QUICK)
+			tween(pill, { BackgroundColor3 = rest() }, QUICK)
 			tween(knob, { Position = position }, QUICK)
 		else
-			pill.BackgroundColor3 = color
+			pill.BackgroundColor3 = rest()
 			knob.Position = position
 		end
 	end
 
 	refresh(false)
 	uiRefreshers[key] = refresh
+	hover(pill, rest, 0.1)
+	bindReset({ row, pill }, key, title, refresh)
 	connect(pill.MouseButton1Click, function()
 		Settings[key] = not Settings[key]
 		refresh(true)
+		notify(title .. (Settings[key] and " enabled" or " disabled"), Settings[key] and "good" or "dim")
 	end)
 end
 
----Add a draggable slider bound to a numeric setting.
+---Add a draggable slider bound to a numeric setting. Click the value to type one.
 ---@param card Frame
 ---@param title string
 ---@param subtitle string?
@@ -3557,58 +3944,98 @@ local function addSlider(card, title, subtitle, key, min, max, step, suffix)
 		Size = UDim2.fromOffset(150, 30),
 		BackgroundTransparency = 1,
 	}, row)
-	local valueLabel = newInstance("TextLabel", {
-		Size = UDim2.new(1, 0, 0, 14),
+	local valueBox = newInstance("TextBox", {
+		Size = UDim2.new(1, 0, 0, 13),
 		BackgroundTransparency = 1,
+		Text = "",
 		TextColor3 = COLORS.text,
 		TextXAlignment = Enum.TextXAlignment.Right,
 		Font = Enum.Font.GothamMedium,
 		TextSize = 11,
+		ClearTextOnFocus = false,
 	}, control)
-	local track = newInstance("TextButton", {
-		Position = UDim2.fromOffset(0, 20),
-		Size = UDim2.new(1, 0, 0, 6),
+	local hit = newInstance("TextButton", {
+		Position = UDim2.fromOffset(0, 14),
+		Size = UDim2.new(1, 0, 0, 16),
+		BackgroundTransparency = 1,
 		Text = "",
 		AutoButtonColor = false,
+	}, control)
+	local track = newInstance("Frame", {
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.fromScale(0, 0.5),
+		Size = UDim2.new(1, 0, 0, 6),
 		BackgroundColor3 = COLORS.off,
 		BorderSizePixel = 0,
-	}, control)
+	}, hit)
 	corner(track, 3)
-	local fill = newInstance("Frame", {
-		Size = UDim2.fromScale(0, 1),
-		BackgroundColor3 = COLORS.accent,
-		BorderSizePixel = 0,
-	}, track)
+	local fill = newInstance("Frame", { Size = UDim2.fromScale(0, 1), BorderSizePixel = 0 }, track)
+	themeBind(fill, "BackgroundColor3")
 	corner(fill, 3)
+	local knob = newInstance("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0, 0.5),
+		Size = UDim2.fromOffset(12, 12),
+		BackgroundColor3 = COLORS.text,
+		BorderSizePixel = 0,
+		ZIndex = 2,
+	}, track)
+	corner(knob, 6)
 
 	local function render()
 		local current = Settings[key] or min
-		fill.Size = UDim2.fromScale(math.clamp((current - min) / (max - min), 0, 1), 1)
+		local alpha = math.clamp((current - min) / (max - min), 0, 1)
+		fill.Size = UDim2.fromScale(alpha, 1)
+		knob.Position = UDim2.fromScale(alpha, 0.5)
 		if step < 1 then
-			valueLabel.Text = string.format("%.2f", current) .. (suffix or "")
+			valueBox.Text = string.format("%.2f", current) .. (suffix or "")
 		else
-			valueLabel.Text = string.format("%d", math.floor(current + 0.5)) .. (suffix or "")
+			valueBox.Text = string.format("%d", math.floor(current + 0.5)) .. (suffix or "")
 		end
+	end
+
+	---Snap a raw number to the slider step and range.
+	local function snap(raw)
+		return math.clamp(roundValue(min + math.floor((raw - min) / step + 0.5) * step), min, max)
 	end
 
 	local function setFromX(x)
 		local alpha = math.clamp((x - track.AbsolutePosition.X) / math.max(track.AbsoluteSize.X, 1), 0, 1)
-		local raw = min + (max - min) * alpha
-		Settings[key] = math.clamp(roundValue(min + math.floor((raw - min) / step + 0.5) * step), min, max)
+		Settings[key] = snap(min + (max - min) * alpha)
 		render()
 	end
 
 	render()
 	uiRefreshers[key] = render
-	connect(track.InputBegan, function(input)
+	bindReset({ row, hit }, key, title, render)
+
+	connect(hit.InputBegan, function(input)
 		if isPointer(input) then
 			activeDrag = setFromX
 			setFromX(input.Position.X)
 		end
 	end)
+	connect(hit.MouseEnter, function()
+		tween(knob, { Size = UDim2.fromOffset(15, 15) }, QUICK)
+	end)
+	connect(hit.MouseLeave, function()
+		tween(knob, { Size = UDim2.fromOffset(12, 12) }, QUICK)
+	end)
+
+	-- Typing an exact value.
+	connect(valueBox.Focused, function()
+		valueBox.Text = (valueBox.Text:gsub("[^%d%.%-]", ""))
+	end)
+	connect(valueBox.FocusLost, function()
+		local number = tonumber((valueBox.Text:gsub("[^%d%.%-]", "")))
+		if number then
+			Settings[key] = snap(number)
+		end
+		render()
+	end)
 end
 
----Add a button that steps through a list of options.
+---Add a button that steps through a list of options; shift click goes back.
 ---@param card Frame
 ---@param title string
 ---@param subtitle string?
@@ -3634,14 +4061,19 @@ local function addCycle(card, title, subtitle, key, options)
 	end
 
 	uiRefreshers[key] = refresh
+	hover(button, function()
+		return COLORS.off
+	end)
+	bindReset({ row, button }, key, title, refresh)
 	connect(button.MouseButton1Click, function()
 		local index = table.find(options, Settings[key]) or 0
-		Settings[key] = options[index % #options + 1]
+		local direction = userInputService:IsKeyDown(Enum.KeyCode.LeftShift) and -1 or 1
+		Settings[key] = options[(index - 1 + direction) % #options + 1]
 		refresh()
 	end)
 end
 
----Add a key capture button bound to a setting. Backspace clears it.
+---Add a key capture button bound to a setting. Backspace restores the default, Escape cancels.
 ---@param card Frame
 ---@param title string
 ---@param subtitle string?
@@ -3662,41 +4094,100 @@ local function addKeybind(card, title, subtitle, key)
 	corner(button, 6)
 
 	local function refresh()
-		button.Text = tostring(Settings[key])
+		local value = tostring(Settings[key])
+		button.Text = value
+		button.TextColor3 = value == "None" and COLORS.dim or COLORS.text
 	end
 
+	refresh()
 	uiRefreshers[key] = refresh
+	hover(button, function()
+		return COLORS.off
+	end)
+	bindReset({ row }, key, title, refresh)
 	connect(button.MouseButton1Click, function()
 		button.Text = "press a key"
+		button.TextColor3 = COLORS.accent
 		bindCapture = function(code)
 			bindCapture = nil
-			Settings[key] = code == Enum.KeyCode.Backspace and "None" or code.Name
+			if code == Enum.KeyCode.Escape then
+				refresh()
+				return
+			end
+
+			if code == Enum.KeyCode.Backspace then
+				Settings[key] = defaultOf(key)
+				refresh()
+				return
+			end
+
+			Settings[key] = code.Name
 			refresh()
+
+			-- A key can only drive one feature; the older bind gives it up.
+			for _, bind in ipairs(TOGGLE_BINDS) do
+				if bind.key ~= key and Settings[bind.key] == code.Name then
+					Settings[bind.key] = "None"
+					local other = uiRefreshers[bind.key]
+					if other then
+						other(false)
+					end
+					notify(code.Name .. " moved from " .. bind.title, "dim")
+				end
+			end
 		end
 	end)
 end
 
----Add a button row that runs a callback.
+---Add a button row that runs a callback. A confirm button needs a second click within 2.5s.
 ---@param card Frame
 ---@param title string
 ---@param subtitle string?
 ---@param buttonText string
 ---@param callback function
-local function addAction(card, title, subtitle, buttonText, callback)
+---@param confirm boolean?
+local function addAction(card, title, subtitle, buttonText, callback, confirm)
 	local row = createRow(card, title, subtitle)
+	local armed = false
 	local button = newInstance("TextButton", {
 		AnchorPoint = Vector2.new(1, 0.5),
 		Position = UDim2.fromScale(1, 0.5),
 		Size = UDim2.fromOffset(80, 24),
-		BackgroundColor3 = COLORS.accent,
 		Text = buttonText,
 		TextColor3 = COLORS.ink,
 		Font = Enum.Font.GothamBold,
 		TextSize = 11,
 		AutoButtonColor = false,
 	}, row)
+	themeBind(button, "BackgroundColor3")
 	corner(button, 6)
-	connect(button.MouseButton1Click, callback)
+
+	local function rest()
+		return armed and COLORS.warn or COLORS.accent
+	end
+
+	hover(button, rest, 0.18)
+	connect(button.MouseButton1Click, function()
+		if confirm and not armed then
+			armed = true
+			button.Text = "Sure?"
+			tween(button, { BackgroundColor3 = COLORS.warn }, QUICK)
+			task.delay(2.5, function()
+				if armed and button.Parent then
+					armed = false
+					button.Text = buttonText
+					tween(button, { BackgroundColor3 = COLORS.accent }, QUICK)
+				end
+			end)
+			return
+		end
+
+		armed = false
+		button.Text = buttonText
+		button.BackgroundColor3 = Color3.new(1, 1, 1)
+		tween(button, { BackgroundColor3 = COLORS.accent }, SMOOTH)
+		callback()
+	end)
 end
 
 ---Add a read only row whose value refreshes while the window is open.
@@ -3744,12 +4235,49 @@ local function addTextCard(page, pageName, title, getText)
 	}, card)
 	newInstance("UIPadding", { PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 10) }, card)
 
+	local section = UI.sectionOf[card]
+	table.insert(section.rows, { row = label, text = title:lower() })
+	if section.collapsed then
+		refreshSection(section)
+	end
+
 	table.insert(infoRows, {
 		label = label,
 		get = function()
 			return activeTab == pageName and getText() or label.Text
 		end,
 	})
+end
+
+---Apply the search text to every section, the tab badges and the empty message.
+local function refreshSearch()
+	local query = UI.query
+	local perPage = {}
+	local total = 0
+
+	for _, section in ipairs(UI.sections) do
+		refreshSection(section)
+		perPage[section.page] = (perPage[section.page] or 0) + section.matches
+		total += section.matches
+	end
+
+	for name, badge in pairs(UI.badges) do
+		badge.Text = query ~= "" and tostring(perPage[name] or 0) or ""
+	end
+
+	if UI.emptyLabel then
+		UI.emptyLabel.Visible = query ~= "" and total == 0
+	end
+
+	-- Jump to the first tab that has a hit when the current one has none.
+	if query ~= "" and (perPage[activeTab] or 0) == 0 then
+		for _, name in ipairs(UI.tabOrder) do
+			if (perPage[name] or 0) > 0 then
+				selectTab(name)
+				break
+			end
+		end
+	end
 end
 
 ---Refresh every info row a few times a second while the window is shown.
@@ -3814,11 +4342,297 @@ function Ren.updateBackground(delta)
 	end
 end
 
----Show or hide the window.
-function Ren.toggleWindow()
-	if window then
-		window.Visible = not window.Visible
+---Stable text form of the saved settings, used to notice changes.
+---@return string
+local function settingsSnapshot()
+	local keys = {}
+	for key, value in pairs(Settings) do
+		local kind = type(value)
+		if kind == "boolean" or kind == "number" or kind == "string" then
+			table.insert(keys, key)
+		end
 	end
+
+	table.sort(keys)
+	local parts = table.create(#keys)
+	for index, key in ipairs(keys) do
+		parts[index] = key .. "=" .. tostring(Settings[key])
+	end
+
+	return table.concat(parts, ";")
+end
+
+---Encode every plain setting as json.
+---@return string
+local function encodeSettings()
+	local data = {}
+	for key, value in pairs(Settings) do
+		local kind = type(value)
+		if kind == "boolean" or kind == "number" or kind == "string" then
+			data[key] = value
+		end
+	end
+
+	return httpService:JSONEncode(data)
+end
+
+---Copy decoded settings in when the key and type match.
+---@param data table
+---@param includeSlot boolean? Also restore the selected preset slot.
+local function applyData(data, includeSlot)
+	for key, value in pairs(data) do
+		local current = Settings[key]
+		local known = current ~= nil or (key:sub(1, 3) == "wl_" and type(value) == "boolean")
+		if known and (includeSlot or key ~= "presetSlot") and (current == nil or type(current) == type(value)) then
+			Settings[key] = value
+		end
+	end
+end
+
+---Get the file path of the selected preset slot.
+---@return string
+local function getPresetPath()
+	return "Ren/" .. (Settings.presetSlot:gsub("%s", "_")) .. ".json"
+end
+
+---Save the current settings into the selected slot.
+function Ren.savePreset()
+	if not (writefile and makefolder) then
+		presetStatus = "No file access"
+		notify(presetStatus, "bad")
+		return
+	end
+
+	pcall(makefolder, "Ren")
+	local ok = pcall(writefile, getPresetPath(), encodeSettings())
+	presetStatus = ok and ("Saved " .. Settings.presetSlot) or "Save failed"
+	notify(presetStatus, ok and "good" or "bad")
+end
+
+---Load the selected slot back into the settings and refresh the controls.
+function Ren.loadPreset()
+	if not (readfile and isfile) then
+		presetStatus = "No file access"
+		notify(presetStatus, "bad")
+		return
+	end
+
+	local path = getPresetPath()
+	if not isfile(path) then
+		presetStatus = "Nothing in " .. Settings.presetSlot
+		notify(presetStatus, "dim")
+		return
+	end
+
+	local ok, data = pcall(function()
+		return httpService:JSONDecode(readfile(path))
+	end)
+	if not ok or type(data) ~= "table" then
+		presetStatus = "Load failed"
+		notify(presetStatus, "bad")
+		return
+	end
+
+	applyData(data, false)
+	Bot.cleanBinds()
+	for _, refresh in pairs(uiRefreshers) do
+		pcall(refresh, false)
+	end
+
+	presetStatus = "Loaded " .. Settings.presetSlot
+	notify(presetStatus, "good")
+end
+
+---Restore the settings written by auto save before the window is built.
+function Ren.autoLoad()
+	if readfile and isfile and isfile(UI.autosavePath) then
+		local ok, data = pcall(function()
+			return httpService:JSONDecode(readfile(UI.autosavePath))
+		end)
+		if ok and type(data) == "table" then
+			applyData(data, true)
+		end
+	end
+
+	UI.autoWasOn = Settings.autoSave == true
+	UI.snapshot = settingsSnapshot()
+end
+
+---Update the status HUD, menu scale and accent theme.
+---@param delta number
+function Ren.updateHud(delta)
+	if UI.scale and UI.lastScale ~= Settings.uiScale then
+		UI.lastScale = Settings.uiScale
+		if UI.open then
+			tween(UI.scale, { Scale = Settings.uiScale }, QUICK)
+		end
+	end
+
+	if UI.theme ~= Settings.uiTheme then
+		applyTheme(Settings.uiTheme)
+	end
+
+	if not UI.hud then
+		return
+	end
+
+	UI.hud.Visible = Settings.hud == true
+	if not UI.hud.Visible then
+		return
+	end
+
+	UI.hudFrames += 1
+	UI.hudAccumulator += delta
+	if UI.hudAccumulator < 0.5 then
+		return
+	end
+
+	local fps = math.floor(UI.hudFrames / UI.hudAccumulator + 0.5)
+	UI.hudFrames = 0
+	UI.hudAccumulator = 0
+
+	local ping = math.floor(getPing() + 0.5)
+	local pingColor = ping < 80 and COLORS.good or (ping < 150 and COLORS.warn or COLORS.bad)
+	UI.hudHeader.Text = string.format(
+		'<font color="#%s"><b>REN</b></font>  %d fps  <font color="#%s">%d ms</font>',
+		COLORS.accent:ToHex(),
+		fps,
+		pingColor:ToHex(),
+		ping
+	)
+
+	local dot = string.format('<font color="#%s">•</font> ', COLORS.accent:ToHex())
+	for index, bind in ipairs(TOGGLE_BINDS) do
+		local line = UI.hudLines[index]
+		if line then
+			line.Visible = Settings[bind.setting] == true
+			line.Text = dot .. bind.title
+		end
+	end
+end
+
+---Write the settings to disk a moment after they change.
+---@param delta number
+function Ren.updateAutosave(delta)
+	UI.saveAccumulator += delta
+	if UI.saveAccumulator < 3 then
+		return
+	end
+	UI.saveAccumulator = 0
+
+	if not (writefile and makefolder) then
+		return
+	end
+
+	-- Turning auto save off still writes once so the choice is remembered.
+	if Settings.autoSave then
+		UI.autoWasOn = true
+	elseif UI.autoWasOn then
+		UI.autoWasOn = false
+	else
+		return
+	end
+
+	local snapshot = settingsSnapshot()
+	if snapshot == UI.snapshot then
+		return
+	end
+
+	UI.snapshot = snapshot
+	pcall(makefolder, "Ren")
+	pcall(writefile, UI.autosavePath, encodeSettings())
+end
+
+---Show or hide the window with a short scale animation.
+function Ren.toggleWindow()
+	if not window or not UI.scale then
+		return
+	end
+
+	UI.open = not UI.open
+	UI.token += 1
+	local token = UI.token
+	local target = Settings.uiScale
+
+	if UI.open then
+		window.Visible = true
+		UI.scale.Scale = target * 0.92
+		tweenService:Create(UI.scale, TweenInfo.new(0.28, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = target }):Play()
+		return
+	end
+
+	tween(UI.scale, { Scale = target * 0.92 }, QUICK)
+	task.delay(0.13, function()
+		if UI.token == token and window then
+			window.Visible = false
+		end
+	end)
+end
+
+---Center the window and restore its default size.
+function Ren.resetWindow()
+	if not window then
+		return
+	end
+
+	tween(window, { Position = UDim2.fromScale(0.5, 0.5), Size = UI.defaultSize }, SMOOTH)
+end
+
+---Put the cursor in the search box.
+function Ren.focusSearch()
+	if not UI.open or not UI.searchBox then
+		return
+	end
+
+	task.defer(function()
+		UI.searchBox:CaptureFocus()
+	end)
+end
+
+---Turn every combat feature off at once.
+function Ren.disableAll()
+	for _, bind in ipairs(TOGGLE_BINDS) do
+		Settings[bind.setting] = false
+	end
+	Settings.uppercutMacro = false
+	Settings.esp = false
+
+	for _, refresh in pairs(uiRefreshers) do
+		pcall(refresh, true)
+	end
+
+	notify("All features disabled", "bad")
+	log("all features disabled")
+end
+
+---Disable everything and hide the window.
+function Ren.panic()
+	Ren.disableAll()
+	if UI.open then
+		Ren.toggleWindow()
+	end
+end
+
+---Restore every setting to its default value.
+function Ren.resetSettings()
+	for key, value in pairs(UI.defaults) do
+		if key ~= "presetSlot" then
+			Settings[key] = value
+		end
+	end
+
+	for key in pairs(Settings) do
+		if key:sub(1, 3) == "wl_" then
+			Settings[key] = false
+		end
+	end
+
+	Bot.cleanBinds()
+	for _, refresh in pairs(uiRefreshers) do
+		pcall(refresh, false)
+	end
+
+	notify("Settings reset to defaults", "good")
 end
 
 ---Draw a highlight on every other player, tinted green when they are whitelisted.
@@ -3868,354 +4682,10 @@ local function removeEsp(player)
 	end
 end
 
----Get the file path of the selected preset slot.
----@return string
-local function getPresetPath()
-	return "Ren/" .. (Settings.presetSlot:gsub("%s", "_")) .. ".json"
-end
-
----Save the current settings into the selected slot.
-function Ren.savePreset()
-	if not (writefile and makefolder) then
-		presetStatus = "No file access"
-		return
-	end
-
-	local data = {}
-	for key, value in pairs(Settings) do
-		local kind = type(value)
-		if kind == "boolean" or kind == "number" or kind == "string" then
-			data[key] = value
-		end
-	end
-
-	pcall(makefolder, "Ren")
-	local ok = pcall(writefile, getPresetPath(), httpService:JSONEncode(data))
-	presetStatus = ok and ("Saved " .. Settings.presetSlot) or "Save failed"
-end
-
----Load the selected slot back into the settings and refresh the controls.
-function Ren.loadPreset()
-	if not (readfile and isfile) then
-		presetStatus = "No file access"
-		return
-	end
-
-	local path = getPresetPath()
-	if not isfile(path) then
-		presetStatus = "Nothing in " .. Settings.presetSlot
-		return
-	end
-
-	local ok, data = pcall(function()
-		return httpService:JSONDecode(readfile(path))
-	end)
-	if not ok or type(data) ~= "table" then
-		presetStatus = "Load failed"
-		return
-	end
-
-	for key, value in pairs(data) do
-		if key ~= "presetSlot" and Settings[key] ~= nil and type(Settings[key]) == type(value) then
-			Settings[key] = value
-		end
-	end
-
-	Bot.cleanBinds()
-	for _, refresh in pairs(uiRefreshers) do
-		refresh(false)
-	end
-	presetStatus = "Loaded " .. Settings.presetSlot
-end
-
----Build the whole Ren window.
-function Ren.buildGui()
-	gui = newInstance("ScreenGui", {
-		Name = "Ren",
-		ResetOnSpawn = false,
-		IgnoreGuiInset = true,
-		ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
-		DisplayOrder = 50,
-	})
-	gui.Parent = (gethui and gethui()) or coreGuiService
-	holder = newInstance("Folder", { Name = "Holder" }, gui)
-
-	local viewport = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize or Vector2.new(1280, 720)
-	local width = math.clamp(viewport.X - 24, 320, 600)
-	local height = math.clamp(viewport.Y - 60, 260, 420)
-	local sideWidth = width >= 480 and 118 or 84
-
-	window = newInstance("Frame", {
-		Name = "Window",
-		AnchorPoint = Vector2.new(0.5, 0.5),
-		Position = UDim2.fromScale(0.5, 0.5),
-		Size = UDim2.fromOffset(width, height),
-		BackgroundTransparency = 1,
-		BorderSizePixel = 0,
-		Active = true,
-	}, gui)
-	corner(window, 12)
-	outline(window, 0.7)
-
-	-- Glass backdrop: a slow gradient with orbs and particles drifting behind everything.
-	backdrop = newInstance("Frame", {
-		Name = "Backdrop",
-		Size = UDim2.fromScale(1, 1),
-		BackgroundColor3 = Color3.new(1, 1, 1),
-		BackgroundTransparency = Settings.uiTransparency,
-		BorderSizePixel = 0,
-		ClipsDescendants = true,
-		ZIndex = 0,
-	}, window)
-	corner(backdrop, 12)
-	backdropGradient = newInstance("UIGradient", {
-		Color = ColorSequence.new({
-			ColorSequenceKeypoint.new(0, Color3.fromRGB(10, 14, 26)),
-			ColorSequenceKeypoint.new(0.5, Color3.fromRGB(14, 44, 52)),
-			ColorSequenceKeypoint.new(1, Color3.fromRGB(30, 18, 54)),
-		}),
-	}, backdrop)
-	backdropFx = newInstance("Frame", {
-		Size = UDim2.fromScale(1, 1),
-		BackgroundTransparency = 1,
-		ZIndex = 0,
-	}, backdrop)
-
-	local orbColors = { COLORS.accent, Color3.fromRGB(150, 110, 255), Color3.fromRGB(80, 160, 255) }
-	for index, color in ipairs(orbColors) do
-		local orb = newInstance("Frame", {
-			AnchorPoint = Vector2.new(0.5, 0.5),
-			Size = UDim2.fromOffset(190 + index * 30, 190 + index * 30),
-			BackgroundColor3 = color,
-			BackgroundTransparency = 0.9,
-			BorderSizePixel = 0,
-			ZIndex = 0,
-		}, backdropFx)
-		corner(orb, 200)
-		table.insert(blobs, { frame = orb, speed = 0.18 + index * 0.07, phase = index * 2.1 })
-	end
-
-	for _ = 1, 22 do
-		local size = math.random(2, 4)
-		local dot = newInstance("Frame", {
-			AnchorPoint = Vector2.new(0.5, 0.5),
-			Size = UDim2.fromOffset(size, size),
-			BackgroundColor3 = COLORS.accent,
-			BackgroundTransparency = 0.55 + math.random() * 0.35,
-			BorderSizePixel = 0,
-			ZIndex = 0,
-		}, backdropFx)
-		corner(dot, 4)
-		table.insert(particles, {
-			frame = dot,
-			x = math.random(),
-			y = math.random(),
-			speed = 0.02 + math.random() * 0.05,
-			phase = math.random() * 6,
-		})
-	end
-
-	-- Title bar doubles as the drag handle.
-	local titleBar = newInstance("Frame", {
-		Size = UDim2.new(1, 0, 0, 38),
-		BackgroundTransparency = 1,
-		Active = true,
-	}, window)
-	newInstance("TextLabel", {
-		Position = UDim2.fromOffset(16, 0),
-		Size = UDim2.new(0.5, 0, 1, 0),
-		BackgroundTransparency = 1,
-		Text = "REN",
-		TextColor3 = COLORS.accent,
-		TextXAlignment = Enum.TextXAlignment.Left,
-		Font = Enum.Font.GothamBlack,
-		TextSize = 18,
-	}, titleBar)
-	newInstance("TextLabel", {
-		AnchorPoint = Vector2.new(1, 0),
-		Position = UDim2.new(1, -48, 0, 0),
-		Size = UDim2.new(0.5, 0, 1, 0),
-		BackgroundTransparency = 1,
-		Text = "The Strongest Battlegrounds",
-		TextColor3 = COLORS.dim,
-		TextXAlignment = Enum.TextXAlignment.Right,
-		Font = Enum.Font.Gotham,
-		TextSize = 11,
-	}, titleBar)
-
-	local closeButton = newInstance("TextButton", {
-		AnchorPoint = Vector2.new(1, 0.5),
-		Position = UDim2.new(1, -10, 0.5, 0),
-		Size = UDim2.fromOffset(24, 24),
-		BackgroundColor3 = COLORS.off,
-		Text = "–",
-		TextColor3 = COLORS.text,
-		Font = Enum.Font.GothamBold,
-		TextSize = 14,
-		AutoButtonColor = false,
-	}, titleBar)
-	corner(closeButton, 6)
-	connect(closeButton.MouseButton1Click, Ren.toggleWindow)
-
-	local dragStart, windowStart = nil, nil
-	connect(titleBar.InputBegan, function(input)
-		if isPointer(input) then
-			dragStart = input.Position
-			windowStart = window.Position
-		end
-	end)
-	connect(userInputService.InputChanged, function(input)
-		if dragStart and isPointerMove(input) then
-			local moved = input.Position - dragStart
-			window.Position = UDim2.new(windowStart.X.Scale, windowStart.X.Offset + moved.X, windowStart.Y.Scale, windowStart.Y.Offset + moved.Y)
-		end
-
-		if activeDrag and isPointerMove(input) then
-			activeDrag(input.Position.X)
-		end
-	end)
-	connect(userInputService.InputEnded, function(input)
-		if isPointer(input) then
-			dragStart = nil
-			activeDrag = nil
-		end
-	end)
-
-	local sidebar = newInstance("Frame", {
-		Position = UDim2.fromOffset(8, 42),
-		Size = UDim2.new(0, sideWidth, 1, -50),
-		BackgroundColor3 = COLORS.side,
-		BorderSizePixel = 0,
-	}, window)
-	corner(sidebar, 10)
-	sidebarFrame = sidebar
-	newInstance("UIListLayout", { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }, sidebar)
-	newInstance("UIPadding", {
-		PaddingTop = UDim.new(0, 6),
-		PaddingLeft = UDim.new(0, 5),
-		PaddingRight = UDim.new(0, 5),
-	}, sidebar)
-
-	local content = newInstance("Frame", {
-		Position = UDim2.fromOffset(sideWidth + 16, 42),
-		Size = UDim2.new(1, -(sideWidth + 24), 1, -50),
-		BackgroundTransparency = 1,
-		ClipsDescendants = true,
-	}, window)
-
-	-- Combat.
-	local combat = addPage("Combat", 1, content, sidebar)
-
-	local block = addSection(combat, "Auto Block")
-	addSwitch(block, "Auto Block", "Hold F when an attack starts", "autoBlock")
-	addKeybind(block, "Toggle Key", "Backspace clears it", "keyAutoBlock")
-	addSwitch(block, "Lock Target", "Turn at the attacker while blocking, off leaves your aim alone", "blockFace")
-	addSlider(block, "Auto Block Rate", "100% blocks everything on time, lower misses more", "blockRate", 0, 100, 5, "%")
-	addAction(block, "Whitelist", "Skip friends and chosen players", "Open", function()
-		selectTab("Whitelist")
-	end)
-
-	block = addSection(combat, "Front Dash Block")
-	addSwitch(block, "Front Dash Block", "Block bullet dashes aimed at you, M1 as they land", "frontBlock")
-	addKeybind(block, "Toggle Key", "Backspace clears it", "keyFrontBlock")
-	addSlider(block, "Front Dash Block Rate", "100% never misses a dash, lower misses more", "frontRate", 0, 100, 5, "%")
-	addAction(block, "Learn Front Dash", "Then front dash yourself", "Learn", function()
-		learning = "front"
-		log("learning front dash: front dash now")
-	end)
-	addInfo(block, "Learned", function()
-		return learning == "front" and "waiting..." or (countLearned("front") .. " ids")
-	end)
-
-	block = addSection(combat, "Consec Block")
-	addSwitch(block, "Consec Block", "Hold F during consecutive punches", "consecBlock")
-	addKeybind(block, "Toggle Key", "Backspace clears it", "keyConsecBlock")
-	addSlider(block, "Consec Block Rate", "100% reacts to every barrage, lower misses more", "consecChance", 0, 100, 5, "%")
-	addAction(block, "Learn Consec", "Then use your own consec", "Learn", function()
-		learning = "barrage"
-		log("learning consec: use your consecutive punches now")
-	end)
-	addInfo(block, "Learned", function()
-		return learning == "barrage" and "waiting..." or (countLearned("barrage") .. " ids")
-	end)
-
-	block = addSection(combat, "Punish")
-	addSwitch(block, "Punish Blocked M1", "Send a timed M1 back after blocking an M1", "punishBlock")
-	addKeybind(block, "Toggle Key", "Backspace clears it", "keyPunishBlock")
-	addSwitch(block, "Punish Consec", "Wait for a consec to end, then send a timed M1", "punishConsec")
-	addKeybind(block, "Toggle Key", "Backspace clears it", "keyPunishConsec")
-	addSlider(block, "Punish Rate", "100% punishes every time, lower misses more", "punishRate", 0, 100, 5, "%")
-	addAction(block, "Learn M1 String", "Then swing for 5 seconds", "Learn", function()
-		learning = "m1"
-		log("learning M1 string: swing now")
-		task.delay(5, function()
-			if learning == "m1" then
-				learning = nil
-				log("M1 learning finished")
-			end
-		end)
-	end)
-	addInfo(block, "Learned M1", function()
-		return learning == "m1" and "swing now..." or (countLearned("m1") .. " ids")
-	end)
-
-	local evade = addSection(combat, "Auto Evasive")
-	addSwitch(evade, "Enabled", "Spams dash to cancel ragdoll", "autoEvasive")
-	addSwitch(evade, "Uppercut Escape M1", "Dash out of a Saitama uppercut, then M1 the enemy", "uppercutMacro")
-	addKeybind(evade, "Toggle Key", "Backspace clears it", "keyEvasive")
-	addSlider(evade, "Auto Evasive Rate", "100% dashes out of every ragdoll, lower misses more", "evasiveChance", 0, 100, 5, "%")
-
-	local shove = addSection(combat, "Shove Auto M1")
-	addSwitch(shove, "Enabled", "M1 when a shove is seen", "shoveM1")
-	addKeybind(shove, "Toggle Key", "Backspace clears it", "keyShoveM1")
-	addSwitch(shove, "Also Block", "Block shoves too", "blockShove")
-	addSlider(shove, "Shove M1 Rate", "100% punishes every shove, lower misses more", "shoveRate", 0, 100, 5, "%")
-	addAction(shove, "Learn Move", "Then use your own shove", "Learn", function()
-		learning = "shove"
-		log("learning shove: use your shove now")
-	end)
-	addInfo(shove, "Learned", function()
-		return learning == "shove" and "waiting..." or (countLearned("shove") .. " ids")
-	end)
-
-	-- Dashes.
-	local dashPage = addPage("Dashes", 2, content, sidebar)
-
-	local input = addSection(dashPage, "M1 Input")
-	addCycle(input, "M1 Method", "How M1s are sent", "m1Method", { "Remote+Mobile", "Remote", "Signal", "Button" })
-	addAction(input, "Test M1", "Send one M1", "Test", function()
-		clickM1("test")
-	end)
-	addSwitch(input, "Lag Compensation", "Send inputs early by ping, jitter and one frame", "lagComp")
-
-	local side = addSection(dashPage, "Side Dash")
-	addSwitch(side, "Auto M1", "M1 on a side dash", "catchEnabled")
-	addKeybind(side, "Toggle Key", "Backspace clears it", "keySideDashM1")
-	addSwitch(side, "Lock Target", "Turn at them for catch, punish and shove M1s, off leaves your aim alone", "catchFace")
-	addSlider(side, "Auto M1 Catch Rate", "100% catches every side dash on time, lower misses more", "catchRate", 0, 100, 5, "%")
-	addSwitch(side, "Predict And Block", "Block side dashes that will reach you", "dashPredict")
-	addSwitch(side, "Visualizer", "Rings and timing line", "catchVisual")
-
-	local boost = addSection(dashPage, "Side Dash Boost")
-	addSwitch(boost, "Boost", "Longer side dash", "sideBoost")
-	addKeybind(boost, "Toggle Key", "Backspace clears it", "keySideBoost")
-
-	local back = addSection(dashPage, "Backdash Cancel M1")
-	addSwitch(back, "Enabled", "Perfectly timed M1 when someone backdash cancels", "bdcCatch")
-	addKeybind(back, "Toggle Key", "Backspace clears it", "keyBackdashM1")
-	addSlider(back, "Backdash Cancel M1 Rate", "100% punishes every cancel on time, lower misses more", "bdcRate", 0, 100, 5, "%")
-	addAction(back, "Learn Backdash", "Then backdash yourself", "Learn", function()
-		learning = "back"
-		log("learning backdash: backdash now")
-	end)
-	addInfo(back, "Learned", function()
-		return learning == "back" and "waiting..." or (countLearned("back") .. " ids")
-	end)
-
-	local counters = addSection(dashPage, "Counters")
-	addSwitch(counters, "Counter Bait", "No M1 into a counter", "counterBait")
-	addSwitch(counters, "Counter Punish", "M1 when a counter ends", "counterPunish")
-
+---Build the Timing, Visuals, Whitelist, Misc and Debug pages.
+---@param content Frame
+---@param sidebar Frame
+local function buildSecondaryPages(content, sidebar)
 	-- Timing.
 	local timingPage = addPage("Timing", 3, content, sidebar)
 
@@ -4249,8 +4719,14 @@ function Ren.buildGui()
 	-- Visuals.
 	local visualsPage = addPage("Visuals", 4, content, sidebar)
 	local interface = addSection(visualsPage, "Interface")
+	addCycle(interface, "Accent Theme", "Recolors the whole menu. Right click any control to reset it", "uiTheme", UI.themeNames)
+	addKeybind(interface, "Menu Key", "Backspace restores RightShift", "keyMenu")
 	addSlider(interface, "Transparency", "0 is solid, higher shows more of the game behind the menu", "uiTransparency", 0, 0.9, 0.05)
+	addSlider(interface, "Menu Scale", "Shrink or grow the whole window", "uiScale", 0.7, 1.4, 0.05, "x")
 	addSwitch(interface, "Animated Background", "Drifting gradient, orbs and particles behind the menu", "animatedBg")
+	addSwitch(interface, "Toasts", "Slide-in notices for toggles, presets and learning", "toasts")
+	addSwitch(interface, "Status HUD", "FPS, ping and the list of features that are on", "hud")
+	addAction(interface, "Reset Window", "Center the window and restore its size", "Reset", Ren.resetWindow)
 
 	local players = addSection(visualsPage, "Players")
 	addSwitch(players, "ESP", "Highlight every player, whitelisted ones show green", "esp")
@@ -4291,6 +4767,8 @@ function Ren.buildGui()
 		if not added then
 			createRow(playersCard, "No other players")
 		end
+
+		refreshSearch()
 	end
 
 	refreshWhitelist()
@@ -4307,9 +4785,22 @@ function Ren.buildGui()
 	addCycle(presets, "Slot", "Preset slot", "presetSlot", { "Slot 1", "Slot 2", "Slot 3" })
 	addAction(presets, "Save", "Store current settings", "Save", Ren.savePreset)
 	addAction(presets, "Load", "Restore saved settings", "Load", Ren.loadPreset)
+	addAction(presets, "Copy Config", "Copy the current settings as json", "Copy", function()
+		if setclipboard then
+			setclipboard(encodeSettings())
+			notify("Config copied to clipboard", "good")
+		else
+			notify("No clipboard access", "bad")
+		end
+	end)
+	addSwitch(presets, "Auto-Save", "Keep settings between sessions, restored on launch", "autoSave")
 	addInfo(presets, "Status", function()
 		return presetStatus
 	end)
+
+	local safety = addSection(miscPage, "Safety")
+	addKeybind(safety, "Panic Key", "Turns every feature off and hides the menu", "keyPanic")
+	addAction(safety, "Disable All", "Turn every combat feature off at once", "Disable", Ren.disableAll)
 
 	local data = addSection(miscPage, "Data")
 	addAction(data, "Reset Learned", "Clears timings, moves and learned animations", "Reset", function()
@@ -4323,10 +4814,12 @@ function Ren.buildGui()
 		table.clear(learned.right)
 		table.clear(learned.m1)
 		table.clear(dashSpeeds)
-	end)
+		notify("Learned data cleared", "dim")
+	end, true)
+	addAction(data, "Reset Settings", "Restore every setting to its default", "Reset", Ren.resetSettings, true)
 	addAction(data, "Unload", "Remove Ren", "Unload", function()
 		Ren.detach()
-	end)
+	end, true)
 
 	-- Debug.
 	local debugPage = addPage("Debug", 7, content, sidebar)
@@ -4347,6 +4840,453 @@ function Ren.buildGui()
 	addTextCard(debugPage, "Debug", "Log", function()
 		return #logLines > 0 and table.concat(logLines, "\n", math.max(#logLines - 24, 1), #logLines) or "Nothing logged yet"
 	end)
+end
+
+---Build the whole Ren window.
+function Ren.buildGui()
+	setThemeColors(Settings.uiTheme)
+
+	gui = newInstance("ScreenGui", {
+		Name = "Ren",
+		ResetOnSpawn = false,
+		IgnoreGuiInset = true,
+		ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+		DisplayOrder = 50,
+	})
+	gui.Parent = (gethui and gethui()) or coreGuiService
+	holder = newInstance("Folder", { Name = "Holder" }, gui)
+
+	local viewport = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize or Vector2.new(1280, 720)
+	local width = math.clamp(viewport.X - 24, 320, 600)
+	local height = math.clamp(viewport.Y - 60, 260, 420)
+	local sideWidth = width >= 480 and 118 or 84
+
+	window = newInstance("Frame", {
+		Name = "Window",
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(width, height),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		Active = true,
+	}, gui)
+	corner(window, 12)
+	outline(window, 0.7)
+	UI.scale = newInstance("UIScale", { Scale = Settings.uiScale }, window)
+	UI.lastScale = Settings.uiScale
+	UI.defaultSize = UDim2.fromOffset(width, height)
+	UI.open = true
+
+	-- Soft drop shadow from three stacked layers.
+	for layer = 1, 3 do
+		local pad = layer * 5
+		corner(newInstance("Frame", {
+			Position = UDim2.fromOffset(-pad, 6 - pad),
+			Size = UDim2.new(1, pad * 2, 1, pad * 2),
+			BackgroundColor3 = Color3.new(0, 0, 0),
+			BackgroundTransparency = 0.84 + layer * 0.03,
+			BorderSizePixel = 0,
+			ZIndex = -1,
+		}, window), 12 + pad)
+	end
+
+	-- Glass backdrop: a slow gradient with orbs and particles drifting behind everything.
+	backdrop = newInstance("Frame", {
+		Name = "Backdrop",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BackgroundTransparency = Settings.uiTransparency,
+		BorderSizePixel = 0,
+		ClipsDescendants = true,
+		ZIndex = 0,
+	}, window)
+	corner(backdrop, 12)
+	backdropGradient = newInstance("UIGradient", {
+		Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, Color3.fromRGB(10, 14, 26)),
+			ColorSequenceKeypoint.new(0.5, Color3.fromRGB(14, 44, 52)),
+			ColorSequenceKeypoint.new(1, Color3.fromRGB(30, 18, 54)),
+		}),
+	}, backdrop)
+	backdropFx = newInstance("Frame", {
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		ZIndex = 0,
+	}, backdrop)
+
+	local orbColors = { COLORS.accent, Color3.fromRGB(150, 110, 255), Color3.fromRGB(80, 160, 255) }
+	for index, color in ipairs(orbColors) do
+		local orb = newInstance("Frame", {
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Size = UDim2.fromOffset(190 + index * 30, 190 + index * 30),
+			BackgroundColor3 = color,
+			BackgroundTransparency = 0.9,
+			BorderSizePixel = 0,
+			ZIndex = 0,
+		}, backdropFx)
+		corner(orb, 200)
+		if index == 1 then
+			themeBind(orb, "BackgroundColor3")
+		end
+		table.insert(blobs, { frame = orb, speed = 0.18 + index * 0.07, phase = index * 2.1 })
+	end
+
+	for _ = 1, 22 do
+		local size = math.random(2, 4)
+		local dot = newInstance("Frame", {
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Size = UDim2.fromOffset(size, size),
+			BackgroundColor3 = COLORS.accent,
+			BackgroundTransparency = 0.55 + math.random() * 0.35,
+			BorderSizePixel = 0,
+			ZIndex = 0,
+		}, backdropFx)
+		corner(dot, 4)
+		themeBind(dot, "BackgroundColor3")
+		table.insert(particles, {
+			frame = dot,
+			x = math.random(),
+			y = math.random(),
+			speed = 0.02 + math.random() * 0.05,
+			phase = math.random() * 6,
+		})
+	end
+
+	-- Title bar doubles as the drag handle; double click recenters.
+	local titleBar = newInstance("Frame", {
+		Size = UDim2.new(1, 0, 0, 38),
+		BackgroundTransparency = 1,
+		Active = true,
+	}, window)
+	themeBind(newInstance("TextLabel", {
+		Position = UDim2.fromOffset(16, 0),
+		Size = UDim2.new(0.5, 0, 1, 0),
+		BackgroundTransparency = 1,
+		Text = "REN",
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Font = Enum.Font.GothamBlack,
+		TextSize = 18,
+	}, titleBar), "TextColor3")
+	newInstance("TextLabel", {
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.new(1, -48, 0, 0),
+		Size = UDim2.new(0.5, 0, 1, 0),
+		BackgroundTransparency = 1,
+		Text = "The Strongest Battlegrounds",
+		TextColor3 = COLORS.dim,
+		TextXAlignment = Enum.TextXAlignment.Right,
+		Font = Enum.Font.Gotham,
+		TextSize = 11,
+	}, titleBar)
+
+	-- Accent line that fades out at both ends.
+	local divider = newInstance("Frame", {
+		Position = UDim2.fromOffset(8, 38),
+		Size = UDim2.new(1, -16, 0, 1),
+		BorderSizePixel = 0,
+	}, window)
+	themeBind(divider, "BackgroundColor3")
+	newInstance("UIGradient", {
+		Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 1),
+			NumberSequenceKeypoint.new(0.5, 0.35),
+			NumberSequenceKeypoint.new(1, 1),
+		}),
+	}, divider)
+
+	local closeButton = newInstance("TextButton", {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -10, 0.5, 0),
+		Size = UDim2.fromOffset(24, 24),
+		BackgroundColor3 = COLORS.off,
+		Text = "–",
+		TextColor3 = COLORS.text,
+		Font = Enum.Font.GothamBold,
+		TextSize = 14,
+		AutoButtonColor = false,
+	}, titleBar)
+	corner(closeButton, 6)
+	hover(closeButton, function()
+		return COLORS.off
+	end)
+	connect(closeButton.MouseButton1Click, Ren.toggleWindow)
+
+	local dragStart, windowStart = nil, nil
+	local resizeStart, resizeSize, resizePosition = nil, nil, nil
+	local lastTitleClick = 0
+	connect(titleBar.InputBegan, function(input)
+		if not isPointer(input) then
+			return
+		end
+
+		local now = os.clock()
+		if now - lastTitleClick < 0.3 then
+			lastTitleClick = 0
+			dragStart = nil
+			tween(window, { Position = UDim2.fromScale(0.5, 0.5) }, SMOOTH)
+			return
+		end
+
+		lastTitleClick = now
+		dragStart = input.Position
+		windowStart = window.Position
+	end)
+
+	-- Grip in the bottom right corner resizes the window.
+	local grip = newInstance("TextButton", {
+		AnchorPoint = Vector2.new(1, 1),
+		Position = UDim2.new(1, -2, 1, -2),
+		Size = UDim2.fromOffset(18, 18),
+		BackgroundTransparency = 1,
+		Text = "",
+		AutoButtonColor = false,
+		ZIndex = 5,
+	}, window)
+	for _, spot in ipairs({ { 12, 12 }, { 8, 12 }, { 12, 8 } }) do
+		corner(newInstance("Frame", {
+			Position = UDim2.fromOffset(spot[1], spot[2]),
+			Size = UDim2.fromOffset(3, 3),
+			BackgroundColor3 = COLORS.dim,
+			BackgroundTransparency = 0.4,
+			BorderSizePixel = 0,
+			ZIndex = 5,
+		}, grip), 2)
+	end
+	connect(grip.InputBegan, function(input)
+		if isPointer(input) then
+			resizeStart = input.Position
+			resizeSize = Vector2.new(window.Size.X.Offset, window.Size.Y.Offset)
+			resizePosition = window.Position
+		end
+	end)
+
+	connect(userInputService.InputChanged, function(input)
+		if not isPointerMove(input) then
+			return
+		end
+
+		if dragStart then
+			local moved = input.Position - dragStart
+			window.Position = UDim2.new(windowStart.X.Scale, windowStart.X.Offset + moved.X, windowStart.Y.Scale, windowStart.Y.Offset + moved.Y)
+		end
+
+		if resizeStart then
+			local scale = math.max(UI.scale.Scale, 0.1)
+			local moved = input.Position - resizeStart
+			local newWidth = math.clamp(resizeSize.X + moved.X / scale, 380, 900)
+			local newHeight = math.clamp(resizeSize.Y + moved.Y / scale, 280, 700)
+			window.Size = UDim2.fromOffset(newWidth, newHeight)
+
+			-- The window is centered on its anchor, so shift it to keep the top left fixed.
+			local shiftX = (newWidth - resizeSize.X) * scale / 2
+			local shiftY = (newHeight - resizeSize.Y) * scale / 2
+			window.Position = UDim2.new(resizePosition.X.Scale, resizePosition.X.Offset + shiftX, resizePosition.Y.Scale, resizePosition.Y.Offset + shiftY)
+		end
+
+		if activeDrag then
+			activeDrag(input.Position.X)
+		end
+	end)
+	connect(userInputService.InputEnded, function(input)
+		if isPointer(input) then
+			dragStart = nil
+			resizeStart = nil
+			activeDrag = nil
+		end
+	end)
+
+	local sidebar = newInstance("Frame", {
+		Position = UDim2.fromOffset(8, 46),
+		Size = UDim2.new(0, sideWidth, 1, -54),
+		BackgroundColor3 = COLORS.side,
+		BorderSizePixel = 0,
+	}, window)
+	corner(sidebar, 10)
+	sidebarFrame = sidebar
+	newInstance("UIListLayout", { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }, sidebar)
+	newInstance("UIPadding", {
+		PaddingTop = UDim.new(0, 6),
+		PaddingLeft = UDim.new(0, 8),
+		PaddingRight = UDim.new(0, 5),
+	}, sidebar)
+
+	-- Search bar above the pages.
+	local searchFrame = newInstance("Frame", {
+		Position = UDim2.fromOffset(sideWidth + 16, 46),
+		Size = UDim2.new(1, -(sideWidth + 24), 0, 26),
+		BackgroundColor3 = COLORS.card,
+		BorderSizePixel = 0,
+	}, window)
+	corner(searchFrame, 8)
+	outline(searchFrame, 0.9)
+	table.insert(glass, searchFrame)
+	UI.searchBox = newInstance("TextBox", {
+		Position = UDim2.fromOffset(10, 0),
+		Size = UDim2.new(1, -36, 1, 0),
+		BackgroundTransparency = 1,
+		Text = "",
+		PlaceholderText = "Search settings   Ctrl+K",
+		PlaceholderColor3 = COLORS.dim,
+		TextColor3 = COLORS.text,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		ClearTextOnFocus = false,
+		Font = Enum.Font.Gotham,
+		TextSize = 12,
+	}, searchFrame)
+	local clearButton = newInstance("TextButton", {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -4, 0.5, 0),
+		Size = UDim2.fromOffset(20, 20),
+		BackgroundTransparency = 1,
+		Text = "×",
+		TextColor3 = COLORS.dim,
+		Font = Enum.Font.GothamBold,
+		TextSize = 16,
+		AutoButtonColor = false,
+	}, searchFrame)
+	connect(clearButton.MouseButton1Click, function()
+		UI.searchBox.Text = ""
+	end)
+	connect(UI.searchBox:GetPropertyChangedSignal("Text"), function()
+		UI.query = UI.searchBox.Text:lower():match("^%s*(.-)%s*$")
+		refreshSearch()
+	end)
+
+	local content = newInstance("Frame", {
+		Position = UDim2.fromOffset(sideWidth + 16, 78),
+		Size = UDim2.new(1, -(sideWidth + 24), 1, -86),
+		BackgroundTransparency = 1,
+		ClipsDescendants = true,
+	}, window)
+	UI.emptyLabel = newInstance("TextLabel", {
+		Size = UDim2.fromScale(1, 0.4),
+		BackgroundTransparency = 1,
+		Text = "No settings match your search",
+		TextColor3 = COLORS.dim,
+		Font = Enum.Font.GothamMedium,
+		TextSize = 12,
+		Visible = false,
+	}, content)
+
+	-- Combat.
+	local combat = addPage("Combat", 1, content, sidebar)
+
+	local block = addSection(combat, "Auto Block")
+	addSwitch(block, "Auto Block", "Hold F when an attack starts", "autoBlock")
+	addKeybind(block, "Toggle Key", "Backspace clears it", "keyAutoBlock")
+	addSwitch(block, "Lock Target", "Turn at the attacker while blocking, off leaves your aim alone", "blockFace")
+	addSlider(block, "Auto Block Rate", "100% blocks everything on time, lower misses more", "blockRate", 0, 100, 5, "%")
+	addAction(block, "Whitelist", "Skip friends and chosen players", "Open", function()
+		selectTab("Whitelist")
+	end)
+
+	block = addSection(combat, "Front Dash Block")
+	addSwitch(block, "Front Dash Block", "Block bullet dashes aimed at you, M1 as they land", "frontBlock")
+	addKeybind(block, "Toggle Key", "Backspace clears it", "keyFrontBlock")
+	addSlider(block, "Front Dash Block Rate", "100% never misses a dash, lower misses more", "frontRate", 0, 100, 5, "%")
+	addAction(block, "Learn Front Dash", "Then front dash yourself", "Learn", function()
+		learning = "front"
+		log("learning front dash: front dash now")
+		notify("Learning front dash: front dash now")
+	end)
+	addInfo(block, "Learned", function()
+		return learning == "front" and "waiting..." or (countLearned("front") .. " ids")
+	end)
+
+	block = addSection(combat, "Consec Block")
+	addSwitch(block, "Consec Block", "Hold F during consecutive punches", "consecBlock")
+	addKeybind(block, "Toggle Key", "Backspace clears it", "keyConsecBlock")
+	addSlider(block, "Consec Block Rate", "100% reacts to every barrage, lower misses more", "consecChance", 0, 100, 5, "%")
+	addAction(block, "Learn Consec", "Then use your own consec", "Learn", function()
+		learning = "barrage"
+		log("learning consec: use your consecutive punches now")
+		notify("Learning consec: use your consecutive punches now")
+	end)
+	addInfo(block, "Learned", function()
+		return learning == "barrage" and "waiting..." or (countLearned("barrage") .. " ids")
+	end)
+
+	block = addSection(combat, "Punish")
+	addSwitch(block, "Punish Blocked M1", "Send a timed M1 back after blocking an M1", "punishBlock")
+	addKeybind(block, "Toggle Key", "Backspace clears it", "keyPunishBlock")
+	addSwitch(block, "Punish Consec", "Wait for a consec to end, then send a timed M1", "punishConsec")
+	addKeybind(block, "Toggle Key", "Backspace clears it", "keyPunishConsec")
+	addSlider(block, "Punish Rate", "100% punishes every time, lower misses more", "punishRate", 0, 100, 5, "%")
+	addAction(block, "Learn M1 String", "Then swing for 5 seconds", "Learn", function()
+		learning = "m1"
+		log("learning M1 string: swing now")
+		notify("Learning M1 string: swing now")
+		task.delay(5, function()
+			if learning == "m1" then
+				learning = nil
+				log("M1 learning finished")
+			end
+		end)
+	end)
+	addInfo(block, "Learned M1", function()
+		return learning == "m1" and "swing now..." or (countLearned("m1") .. " ids")
+	end)
+
+	local evade = addSection(combat, "Auto Evasive")
+	addSwitch(evade, "Enabled", "Spams dash to cancel ragdoll", "autoEvasive")
+	addSwitch(evade, "Uppercut Escape M1", "Dash out of a Saitama uppercut, then M1 the enemy", "uppercutMacro")
+	addKeybind(evade, "Toggle Key", "Backspace clears it", "keyEvasive")
+	addSlider(evade, "Auto Evasive Rate", "100% dashes out of every ragdoll, lower misses more", "evasiveChance", 0, 100, 5, "%")
+
+	local shove = addSection(combat, "Shove Auto M1")
+	addSwitch(shove, "Enabled", "M1 when a shove is seen", "shoveM1")
+	addKeybind(shove, "Toggle Key", "Backspace clears it", "keyShoveM1")
+	addSwitch(shove, "Also Block", "Block shoves too", "blockShove")
+	addSlider(shove, "Shove M1 Rate", "100% punishes every shove, lower misses more", "shoveRate", 0, 100, 5, "%")
+	addAction(shove, "Learn Move", "Then use your own shove", "Learn", function()
+		learning = "shove"
+		log("learning shove: use your shove now")
+		notify("Learning shove: use your shove now")
+	end)
+	addInfo(shove, "Learned", function()
+		return learning == "shove" and "waiting..." or (countLearned("shove") .. " ids")
+	end)
+
+	-- Dashes.
+	local dashPage = addPage("Dashes", 2, content, sidebar)
+
+	local input = addSection(dashPage, "M1 Input")
+	addCycle(input, "M1 Method", "How M1s are sent", "m1Method", { "Remote+Mobile", "Remote", "Signal", "Button" })
+	addAction(input, "Test M1", "Send one M1", "Test", function()
+		clickM1("test")
+	end)
+	addSwitch(input, "Lag Compensation", "Send inputs early by ping, jitter and one frame", "lagComp")
+
+	local side = addSection(dashPage, "Side Dash")
+	addSwitch(side, "Auto M1", "M1 on a side dash", "catchEnabled")
+	addKeybind(side, "Toggle Key", "Backspace clears it", "keySideDashM1")
+	addSwitch(side, "Lock Target", "Turn at them for catch, punish and shove M1s, off leaves your aim alone", "catchFace")
+	addSlider(side, "Auto M1 Catch Rate", "100% catches every side dash on time, lower misses more", "catchRate", 0, 100, 5, "%")
+	addSwitch(side, "Predict And Block", "Block side dashes that will reach you", "dashPredict")
+	addSwitch(side, "Visualizer", "Rings and timing line", "catchVisual")
+
+	local boost = addSection(dashPage, "Side Dash Boost")
+	addSwitch(boost, "Boost", "Longer side dash", "sideBoost")
+	addKeybind(boost, "Toggle Key", "Backspace clears it", "keySideBoost")
+
+	local back = addSection(dashPage, "Backdash Cancel M1")
+	addSwitch(back, "Enabled", "Perfectly timed M1 when someone backdash cancels", "bdcCatch")
+	addKeybind(back, "Toggle Key", "Backspace clears it", "keyBackdashM1")
+	addSlider(back, "Backdash Cancel M1 Rate", "100% punishes every cancel on time, lower misses more", "bdcRate", 0, 100, 5, "%")
+	addAction(back, "Learn Backdash", "Then backdash yourself", "Learn", function()
+		learning = "back"
+		log("learning backdash: backdash now")
+		notify("Learning backdash: backdash now")
+	end)
+	addInfo(back, "Learned", function()
+		return learning == "back" and "waiting..." or (countLearned("back") .. " ids")
+	end)
+
+	local counters = addSection(dashPage, "Counters")
+	addSwitch(counters, "Counter Bait", "No M1 into a counter", "counterBait")
+	addSwitch(counters, "Counter Punish", "M1 when a counter ends", "counterPunish")
+
+	buildSecondaryPages(content, sidebar)
 
 	-- Small round button that brings the window back, mostly for touch.
 	launcher = newInstance("TextButton", {
@@ -4354,16 +5294,79 @@ function Ren.buildGui()
 		Size = UDim2.fromOffset(34, 34),
 		BackgroundColor3 = COLORS.bg,
 		Text = "R",
-		TextColor3 = COLORS.accent,
 		Font = Enum.Font.GothamBlack,
 		TextSize = 16,
 		AutoButtonColor = false,
 	}, gui)
+	themeBind(launcher, "TextColor3")
 	corner(launcher, 17)
 	outline(launcher, 0.4)
+	hover(launcher, function()
+		return COLORS.bg
+	end, 0.08)
 	connect(launcher.MouseButton1Click, Ren.toggleWindow)
 
-	selectTab("Combat")
+	-- Toast stack in the bottom right corner.
+	UI.toastHolder = newInstance("Frame", {
+		AnchorPoint = Vector2.new(1, 1),
+		Position = UDim2.new(1, -16, 1, -16),
+		Size = UDim2.fromOffset(240, 220),
+		BackgroundTransparency = 1,
+	}, gui)
+	newInstance("UIListLayout", {
+		Padding = UDim.new(0, 6),
+		SortOrder = Enum.SortOrder.LayoutOrder,
+		VerticalAlignment = Enum.VerticalAlignment.Bottom,
+		HorizontalAlignment = Enum.HorizontalAlignment.Right,
+	}, UI.toastHolder)
+
+	-- Status HUD: fps, ping and the features that are currently on.
+	UI.hud = newInstance("Frame", {
+		Position = UDim2.fromOffset(54, 64),
+		Size = UDim2.fromOffset(0, 0),
+		AutomaticSize = Enum.AutomaticSize.XY,
+		BackgroundColor3 = COLORS.bg,
+		BackgroundTransparency = 0.25,
+		BorderSizePixel = 0,
+	}, gui)
+	corner(UI.hud, 8)
+	outline(UI.hud, 0.6)
+	newInstance("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 2) }, UI.hud)
+	newInstance("UIPadding", {
+		PaddingTop = UDim.new(0, 6),
+		PaddingBottom = UDim.new(0, 6),
+		PaddingLeft = UDim.new(0, 10),
+		PaddingRight = UDim.new(0, 10),
+	}, UI.hud)
+	UI.hudHeader = newInstance("TextLabel", {
+		Size = UDim2.fromOffset(0, 16),
+		AutomaticSize = Enum.AutomaticSize.X,
+		BackgroundTransparency = 1,
+		RichText = true,
+		Text = "REN",
+		TextColor3 = COLORS.text,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Font = Enum.Font.GothamMedium,
+		TextSize = 12,
+		LayoutOrder = 0,
+	}, UI.hud)
+	for index in ipairs(TOGGLE_BINDS) do
+		UI.hudLines[index] = newInstance("TextLabel", {
+			Size = UDim2.fromOffset(0, 14),
+			AutomaticSize = Enum.AutomaticSize.X,
+			BackgroundTransparency = 1,
+			RichText = true,
+			Text = "",
+			TextColor3 = COLORS.dim,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			Font = Enum.Font.Gotham,
+			TextSize = 11,
+			Visible = false,
+			LayoutOrder = index,
+		}, UI.hud)
+	end
+
+	selectTab("Combat", true)
 	for name, button in pairs(tabButtons) do
 		connect(button.MouseButton1Click, function()
 			selectTab(name)
@@ -4388,12 +5391,15 @@ local STEPS = {
 	"updateLockFrame",
 	"updateEsp",
 	"updateBackground",
+	"updateHud",
+	"updateAutosave",
 	"updateInfo",
 }
 local stepErrors = {}
 
 ---Initialize the script.
 function Ren.init()
+	Ren.autoLoad()
 	Ren.buildGui()
 	Bot.cleanBinds()
 	Bot.cleanLearned()
@@ -4425,10 +5431,17 @@ function Ren.init()
 	connect(playersService.PlayerRemoving, removeEsp)
 
 	log("Ren loaded; input remote " .. (getRemote() and "found" or "missing"))
+	notify(string.format("Ren loaded  •  %s opens the menu", Settings.keyMenu), "good")
 end
 
 ---Tear everything down and restore touched state.
 function Ren.detach()
+	-- Flush pending settings, but never before they were loaded.
+	if UI.snapshot then
+		UI.saveAccumulator = 3
+		pcall(Ren.updateAutosave, 0)
+	end
+
 	for _, connection in ipairs(connections) do
 		connection:Disconnect()
 	end
@@ -4487,3 +5500,4 @@ end
 shared.Ren = Ren
 
 xpcall(Ren.init, onInitializeError)
+
